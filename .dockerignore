@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+data/projects/
+data/settings.json
+data/cloned_voices.json
+data/voice_samples/
+.git/

@@ -1,0 +1,1657 @@
+"""FastAPI 服务：项目/素材/文案/配音/分镜/模板/渲染 API + 静态工作台。"""
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import threading
+import time
+from pathlib import Path
+
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import analyzer, bgm, cancel, providers, realestate, render, script_gen, stock, store, tts, vision, voice_clone
+from .config import DATA_DIR, STATIC_DIR, load_settings, save_settings
+from .models import (GenerateScriptRequest, Project, RenderRequest, ScriptSegment,
+                     UpdateProjectRequest)
+from .ffmpeg_utils import probe_media
+from .store import (abs_path, asset_dir, audio_dir, create_project, delete_project, list_projects, load_project, new_id, project_dir, save_project)
+from .themes import get_theme, list_themes
+
+app = FastAPI(title="视频制作工作台", version="1.0.0")
+
+# 全局渲染任务表：{job_id: {status, progress, stage, detail, logs, result, error, project_id}}
+JOBS: dict[str, dict] = {}
+JOBS_LOCK = threading.Lock()  # 保护 JOBS 的增删与遍历（任务线程与请求线程并发访问）
+
+
+# ----------------------------- 通用 -----------------------------
+
+def _get(pid: str) -> Project:
+    try:
+        return load_project(pid)
+    except ValueError:
+        raise HTTPException(400, "无效的项目 ID")
+    except FileNotFoundError:
+        raise HTTPException(404, "项目不存在")
+
+
+async def _save_upload_stream(uf: UploadFile, dst: Path, chunk_size: int = 1 << 20,
+                              max_bytes: int = 500 * 1024 * 1024) -> int:
+    """分块流式写入上传文件并限制最大体积，避免大视频一次性读入内存导致 OOM。"""
+    written = 0
+    try:
+        with open(dst, "wb") as f:
+            while True:
+                chunk = await uf.read(chunk_size)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if max_bytes and written > max_bytes:
+                    raise HTTPException(413, f"文件过大，最大支持 {max_bytes // (1024 * 1024)} MB")
+                f.write(chunk)
+    except Exception:
+        dst.unlink(missing_ok=True)
+        raise
+    return written
+
+
+def _extract_docx_text(raw: bytes) -> str:
+    """用标准库 zipfile + ElementTree 提取 .docx 段落纯文本（无需额外依赖）。"""
+    import io
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        if "word/document.xml" not in zf.namelist():
+            raise ValueError("无效的 docx 文件")
+        xml_bytes = zf.read("word/document.xml")
+    root = ET.fromstring(xml_bytes)
+    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    paras: list[str] = []
+    for p in root.findall(".//w:p", ns):
+        texts = [t.text for t in p.findall(".//w:t", ns) if t.text]
+        line = "".join(texts).strip()
+        if line:
+            paras.append(line)
+    return "\n".join(paras)
+
+
+@app.post("/api/extract-text")
+async def api_extract_text(file: UploadFile = File(...)):
+    """解析上传的文字介绍文件（.txt / .md / .docx），返回纯文本。"""
+    name = file.filename or "intro.txt"
+    ext = Path(name).suffix.lower()
+    if ext not in (".txt", ".md", ".docx"):
+        raise HTTPException(400, "仅支持 .txt / .md / .docx 文字文件")
+    max_bytes = 5 * 1024 * 1024
+    raw = await file.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise HTTPException(413, "文字文件过大，最大支持 5 MB")
+    try:
+        if ext == ".docx":
+            text = _extract_docx_text(raw)
+        else:
+            for enc in ("utf-8-sig", "utf-8", "gb18030"):
+                try:
+                    text = raw.decode(enc)
+                    break
+                except UnicodeDecodeError:
+                    continue
+            else:
+                text = raw.decode("utf-8", errors="replace")
+    except Exception as e:
+        raise HTTPException(400, f"文件解析失败：{e}")
+    return {"text": text.strip(), "name": name}
+
+
+def _proj_out(proj: Project) -> dict:
+    d = proj.model_dump()
+    # 给前端补充绝对可访问的 URL
+    for a in d.get("assets", []):
+        a["thumb_url"] = f"/api/projects/{proj.id}/assets/{a['id']}/thumb" if a.get("thumb") else None
+        a["file_url"] = f"/api/projects/{proj.id}/assets/{a['id']}/file"
+    # 解析后的主题（合并预设 + 用户覆盖），前端据此显示画幅等
+    resolved = get_theme(proj.theme_id, proj.theme)
+    d["theme_resolved"] = resolved.model_dump()
+    d["voice_list"] = tts.VOICES + voice_clone.as_voice_options()
+    return d
+
+
+# ----------------------------- 设置 -----------------------------
+
+_SECRET_FIELDS = {
+    "llm": ["api_key"],
+    "vision": ["api_key"],
+    "tts": ["openai_api_key", "azure_key", "minimax_key", "elevenlabs_key", "siliconflow_key", "fish_key", "mimo_key"],
+    "stock": ["pexels_key", "pixabay_key"],
+}
+
+
+def _mask_settings(s: dict) -> dict:
+    out = json.loads(json.dumps(s))
+    for sect, keys in _SECRET_FIELDS.items():
+        for k in keys:
+            if out.get(sect, {}).get(k):
+                out[sect][k] = "***"
+    return out
+
+
+@app.get("/api/settings")
+def api_get_settings():
+    s = load_settings()
+    out = _mask_settings(s)
+    llm_ready = providers.is_llm_ready()
+    out["has_llm"] = llm_ready
+    out["llm_providers"] = providers.list_providers()
+    out["engine_status"] = {
+        "llm_configured": llm_ready,
+        "vision_configured": providers.is_vision_ready(),
+        "tts_engine": s["tts"].get("engine", "edge"),
+        "font": bool(render.FONT_PATH),
+        "ffmpeg": bool(render.FF),
+        "voices": len(tts.VOICES),
+        "stock_configured": bool(s["stock"].get("pexels_key") or s["stock"].get("pixabay_key")),
+        "bgm_count": len(bgm.list_tracks()),
+    }
+    return out
+
+
+@app.post("/api/settings")
+def api_save_settings(patch: dict):
+    # 保留脱敏占位不被覆盖
+    for sect, keys in _SECRET_FIELDS.items():
+        for k in keys:
+            if (patch.get(sect) or {}).get(k) == "***":
+                patch[sect].pop(k, None)
+    new = save_settings(patch)
+    return _mask_settings(new)
+
+
+@app.post("/api/settings/test-llm")
+def api_test_llm(body: dict = None):
+    """测试大模型连通性（可传临时覆盖，不保存）。"""
+    body = body or {}
+    override = {k: body.get(k) for k in ("provider", "base_url", "api_key", "model") if body.get(k)}
+    if override.get("api_key") == "***":
+        override.pop("api_key", None)
+    return providers.test_connection(override or None)
+
+
+@app.post("/api/settings/test-tts")
+def api_test_tts(body: dict = None):
+    """试听当前 TTS 引擎（含多厂商，支持传入临时配置覆盖）。"""
+    body = body or {}
+    text = (body.get("text") or "您好，这是配音测试。").strip()[:80]
+    voice = body.get("voice") or "zh-CN-XiaoxiaoNeural"
+    engine = body.get("engine")
+    cfg_override = body.get("tts") if isinstance(body.get("tts"), dict) else None
+    d = audio_dir("_tts_test")
+    try:
+        r = tts.synthesize_segment(text, voice, "+0%", d, new_id("t"), engine=engine, cfg_override=cfg_override)
+        # 只保留最近 10 个试听文件
+        try:
+            files = sorted(d.glob("*"), key=lambda f: f.stat().st_mtime, reverse=True)
+            for f in files[10:]:
+                f.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return {"ok": True, "duration": r["duration"], "audio_url": f"/api/tts-test/{Path(r['audio_path']).name}"}
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:300]}
+
+
+@app.get("/api/tts-test/{name}")
+def api_tts_test_file(name: str):
+    p = audio_dir("_tts_test") / Path(name).name
+    if not p.exists():
+        raise HTTPException(404)
+    return FileResponse(p)
+
+
+# ----------------------------- 内置 BGM / 在线素材 -----------------------------
+
+@app.get("/api/bgm")
+def api_bgm_list():
+    return {"tracks": bgm.list_tracks()}
+
+
+@app.get("/api/bgm/{name}")
+def api_bgm_file(name: str):
+    p = bgm.BGM_DIR / Path(name).name
+    if not p.exists():
+        raise HTTPException(404)
+    return FileResponse(p, media_type="audio/mpeg")
+
+
+@app.get("/api/stock/search")
+def api_stock_search(q: str, orientation: str = "landscape"):
+    try:
+        items = stock.search_stock(q, orientation=orientation, per_page=9)
+        return {"items": items, "count": len(items)}
+    except Exception as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/projects/{pid}/stock/add")
+def api_stock_add(pid: str, body: dict = None):
+    """把在线素材加入项目（按搜索结果 URL 下载并分析）。"""
+    from .store import probe_and_import
+    _get(pid)
+    body = body or {}
+    items = body.get("items") or ([body["item"]] if body.get("item") else [])
+    if not items:
+        raise HTTPException(400, "缺少素材信息")
+    # 下载放在锁外，避免长时间占用项目锁；落库在锁内
+    downloaded = []
+    try:
+        for it in items:
+            tmp = None
+            try:
+                tmp = stock.download_to_project(pid, it)
+                asset = probe_and_import(pid, tmp, f"在线_{it.get('query', '素材')}_{it.get('id', '')}.mp4")
+                asset.tags = list(dict.fromkeys((asset.tags or []) + ["在线素材"]))
+                if asset.kind == "video":
+                    try:
+                        asset.analysis = analyzer.analyze_video(abs_path(pid, asset.path))
+                    except Exception:
+                        pass
+                downloaded.append(asset)
+            except Exception as e:
+                raise HTTPException(400, f"下载失败: {e}")
+            finally:
+                if tmp is not None:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+        with store.project_lock(pid):
+            proj = _get(pid)
+            proj.assets.extend(downloaded)
+            save_project(proj)
+    except Exception:
+        for a in downloaded:
+            store.cleanup_asset_files(pid, a)
+        raise
+    return {"assets": [a.model_dump() for a in downloaded]}
+
+
+# ----------------------------- 主题/声音 -----------------------------
+
+@app.get("/api/themes")
+def api_themes():
+    return {"themes": list_themes()}
+
+
+@app.get("/api/voices")
+def api_voices():
+    return {"voices": tts.VOICES + voice_clone.as_voice_options(),
+            "clone_providers": voice_clone.PROVIDERS}
+
+
+@app.get("/api/voices/cloned")
+def api_cloned_voices():
+    return {"voices": voice_clone.as_voice_options(), "providers": voice_clone.PROVIDERS}
+
+
+def _clone_voice_sync(raw: Path, provider: str, name: str, text: str) -> dict:
+    from .ffmpeg_utils import probe_media, run as ff_run
+    from .config import ffmpeg_exe
+    wav = raw.with_suffix(".wav")
+    try:
+        # 统一转成 16k 单声道 wav：兼容浏览器录音 webm / m4a 等，且是克隆 API 都接受的格式
+        r = ff_run([ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y", "-i", str(raw),
+                    "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav)], timeout=120)
+        if r.returncode != 0 or not wav.exists() or wav.stat().st_size < 1000:
+            raise HTTPException(400, "音频无法识别，请换一段 mp3 / wav / m4a 录音")
+        info = probe_media(wav)
+        if float(info.get("duration") or 0) < 3:
+            raise HTTPException(400, "录音太短，请至少录制 3 秒以上（建议 10~30 秒）")
+        rec = voice_clone.clone_voice(provider, name, wav, text)
+        return {"ok": True, "voice": rec, "duration": info.get("duration")}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(400, str(e))
+    finally:
+        for f in (raw, wav):
+            try:
+                f.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
+@app.post("/api/voices/clone")
+async def api_clone_voice(file: UploadFile = File(...), name: str = Form("我的音色"),
+                          provider: str = Form("fish"), text: str = Form("")):
+    """上传一段人声录音（或浏览器录音 webm），克隆成自定义音色（Fish Audio / ElevenLabs / MiMo）。"""
+    ext = Path(file.filename or "sample.mp3").suffix.lower() or ".mp3"
+    if ext not in (".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".webm"):
+        raise HTTPException(400, "请上传 mp3 / wav / m4a / webm 等音频文件")
+    d = DATA_DIR / "voice_samples"
+    d.mkdir(parents=True, exist_ok=True)
+    raw = d / f"{new_id('vc')}{ext}"
+    await _save_upload_stream(file, raw, max_bytes=50 * 1024 * 1024)
+    return await asyncio.to_thread(_clone_voice_sync, raw, provider, name, text)
+
+
+@app.delete("/api/voices/cloned/{vid:path}")
+def api_delete_cloned_voice(vid: str):
+    if not voice_clone.delete_voice(vid):
+        raise HTTPException(404, "克隆音色不存在")
+    return {"ok": True}
+
+
+# ----------------------------- 项目 -----------------------------
+
+@app.get("/api/projects")
+def api_projects():
+    return {"projects": list_projects()}
+
+
+@app.post("/api/projects")
+def api_create_project(body: dict = None):
+    body = body or {}
+    p = create_project(body.get("name") or "未命名项目")
+    return _proj_out(p)
+
+
+@app.get("/api/projects/{pid}")
+def api_get_project(pid: str):
+    proj = _get(pid)
+    # 惰性清理：历史遗留的孤儿配音文件（不在任何分镜引用中）。
+    # 注意：任务进行中时不能清理——后台 TTS 刚生成的新 wav 尚未写入 segments，
+    # 此时按旧 segments 清理会误删。只在没有进行中任务时执行。
+    try:
+        if not _active_job_for(pid):
+            with store.project_lock(pid):
+                _cleanup_orphan_audio(pid, _get(pid).segments, force=True)
+    except Exception:
+        pass
+    return _proj_out(proj)
+
+
+@app.patch("/api/projects/{pid}")
+def api_update_project(pid: str, req: UpdateProjectRequest):
+    with store.project_lock(pid):
+        proj = _get(pid)
+        old_script = proj.script
+        data = req.model_dump(exclude_none=True)
+        for k in ("name", "topic", "script", "voice", "voice_rate", "avatar", "settings"):
+            if k in data:
+                setattr(proj, k, data[k])
+        if "theme_id" in data and data["theme_id"] != proj.theme_id:
+            # 切换主题预设：清空旧主题的视觉覆盖（保留文案/音乐/数字人开关等用户内容）
+            from .themes import reset_visual_override
+            proj.theme_id = data["theme_id"]
+            proj.theme = reset_visual_override(proj.theme)
+        if "theme" in data:
+            from .themes import clean_override
+            # 仅保存用户覆盖字段（主题预设的配色等不复制），切主题时自动跟随新预设
+            merged_theme = clean_override({**(proj.theme or {}), **data["theme"]})
+            bgm_val = merged_theme.get("bgm")
+            if bgm_val and bgm_val not in ("random", "auto") and not str(bgm_val).startswith("output"):
+                if abs_path(pid, str(bgm_val)) is None:
+                    merged_theme.pop("bgm", None)
+            proj.theme = merged_theme
+        if "segments" in data:
+            old = {s.id: s for s in proj.segments}
+            new_segs = []
+            for s in data["segments"]:
+                sid = s.get("id") or new_id("s")
+                prev = old.get(sid)
+                base = prev.model_dump() if prev else {}
+                base.update(s)
+                if base.get("audio_path") and abs_path(pid, base["audio_path"]) is None:
+                    base["audio_path"] = None
+                base["id"] = sid
+                base.setdefault("text", "")
+                new_segs.append(ScriptSegment(**base))
+            proj.segments = new_segs
+            _cleanup_orphan_audio(pid, new_segs)
+        elif "script" in data and data["script"] != old_script:
+            # 文案变了：清空既有分镜，等下一次生成/渲染重新拆句
+            proj.segments = []
+            proj.settings = {k: v for k, v in (proj.settings or {}).items() if k not in ("timeline", "variants")}
+            _cleanup_orphan_audio(pid, [])
+        save_project(proj)
+        return _proj_out(proj)
+
+
+@app.delete("/api/projects/{pid}")
+def api_delete_project(pid: str):
+    _get(pid)
+    delete_project(pid)
+    return {"ok": True}
+
+
+# ----------------------------- 素材 -----------------------------
+
+def _process_uploaded_assets(pid: str, staged: list[tuple[str, Path]]) -> tuple[list[dict], list[dict]]:
+    """在工作线程中执行 ffmpeg 探测、缩略图与视频分析（不阻塞事件循环），完成后锁内写回项目。"""
+    imported = []
+    failed: list[dict] = []
+    for name, tmp in staged:
+        try:
+            asset = store.probe_and_import(pid, tmp, name)
+            if asset.kind == "video":
+                try:
+                    asset.analysis = analyzer.analyze_video(abs_path(pid, asset.path))
+                except Exception:
+                    pass
+            elif asset.kind == "audio":
+                try:
+                    asset.analysis = {"duration": probe_media(abs_path(pid, asset.path)).get("duration", 0)}
+                except Exception:
+                    pass
+            asset.tags = analyzer.auto_tag_asset(asset)
+            # 若已配置视觉模型，上传时自动识别画面内容（失败静默，不影响上传）
+            if asset.kind in ("image", "video") and providers.is_vision_ready():
+                try:
+                    vres = vision.describe_asset(abs_path(pid, asset.path), asset.kind, asset.duration)
+                    if vres:
+                        asset.caption = vres.get("caption", "")
+                        asset.vision_meta = vres
+                        if vres.get("tags"):
+                            asset.tags = list(dict.fromkeys((asset.tags or []) + vres["tags"]))
+                except Exception:
+                    pass
+            imported.append(asset)
+        except Exception as e:
+            failed.append({"name": name, "error": str(e)[:200]})
+        finally:
+            tmp.unlink(missing_ok=True)
+    added: list[dict] = []
+    if imported:
+        with store.project_lock(pid):
+            proj = _get(pid)
+            proj.assets.extend(imported)
+            save_project(proj)
+        for asset in imported:
+            a = asset.model_dump()
+            a["thumb_url"] = f"/api/projects/{pid}/assets/{a['id']}/thumb" if a.get("thumb") else None
+            a["file_url"] = f"/api/projects/{pid}/assets/{a['id']}/file"
+            added.append(a)
+    return added, failed
+
+
+@app.post("/api/projects/{pid}/assets")
+async def api_upload_assets(pid: str, files: list[UploadFile] = File(...)):
+    _get(pid)
+    adir = asset_dir(pid)
+    staged: list[tuple[str, Path]] = []
+    failed: list[dict] = []
+    for uf in files:
+        name = uf.filename or "upload.bin"
+        kind = store.guess_kind(name)
+        if not kind:
+            failed.append({"name": name, "error": "不支持的文件类型（支持 jpg/png/heic/mp4/mp3 等）"})
+            continue
+        tmp = adir / f"tmp_{new_id()}_{Path(name).suffix}"
+        try:
+            await _save_upload_stream(uf, tmp)
+            staged.append((name, tmp))
+        except Exception as e:
+            tmp.unlink(missing_ok=True)
+            failed.append({"name": name, "error": str(e)[:200]})
+    added, proc_failed = await asyncio.to_thread(_process_uploaded_assets, pid, staged)
+    return {"assets": added, "failed": failed + proc_failed}
+
+
+@app.delete("/api/projects/{pid}/assets/{aid}")
+def api_delete_asset(pid: str, aid: str):
+    with store.project_lock(pid):
+        proj = _get(pid)
+        asset = next((a for a in proj.assets if a.id == aid), None)
+        if not asset:
+            raise HTTPException(404, "素材不存在")
+        store.cleanup_asset_files(pid, asset)
+        proj.assets = [a for a in proj.assets if a.id != aid]
+        for s in proj.segments:
+            if s.asset_id == aid:
+                s.asset_id = None
+                s.asset_start = 0.0
+        # 素材变了，旧成片时间线不再准确；清掉残留 timeline，避免前端展示过期数据
+        if proj.settings and "timeline" in proj.settings:
+            proj.settings = {k: v for k, v in proj.settings.items() if k != "timeline"}
+        save_project(proj)
+        return {"ok": True}
+
+
+@app.post("/api/projects/{pid}/assets/reorder")
+def api_reorder_assets(pid: str, body: dict = None):
+    """调整素材顺序（前端拖拽/上下移后保存）。body: {ids: [...]}"""
+    with store.project_lock(pid):
+        proj = _get(pid)
+        ids = (body or {}).get("ids") or []
+        if not ids:
+            raise HTTPException(400, "缺少顺序")
+        by_id = {a.id: a for a in proj.assets}
+        ordered = [by_id[i] for i in ids if i in by_id]
+        rest = [a for a in proj.assets if a.id not in set(ids)]
+        proj.assets = ordered + rest
+        save_project(proj)
+        return {"ok": True, "assets": [a.model_dump() for a in proj.assets]}
+
+
+@app.patch("/api/projects/{pid}/assets/{aid}")
+def api_update_asset(pid: str, aid: str, body: dict = None):
+    """修改素材标注（房间名）。body: {room: "客厅"|""}"""
+    with store.project_lock(pid):
+        proj = _get(pid)
+        asset = next((a for a in proj.assets if a.id == aid), None)
+        if not asset:
+            raise HTTPException(404, "素材不存在")
+        body = body or {}
+        if "room" in body:
+            room = (body.get("room") or "").strip() or None
+            asset.room = room
+            # 同步 tags 里的房间标签
+            rooms = {r for r, _ in realestate.ROOM_RULES}
+            asset.tags = [t for t in (asset.tags or []) if t not in rooms]
+            if room:
+                asset.tags.append(room)
+        save_project(proj)
+        return {"ok": True, "asset": asset.model_dump()}
+
+
+@app.get("/api/projects/{pid}/assets/{aid}/thumb")
+def api_asset_thumb(pid: str, aid: str):
+    proj = _get(pid)
+    asset = next((a for a in proj.assets if a.id == aid), None)
+    if not asset or not asset.thumb:
+        raise HTTPException(404)
+    p = abs_path(pid, asset.thumb)
+    if not p or not p.exists():
+        raise HTTPException(404)
+    return FileResponse(p)
+
+
+@app.get("/api/projects/{pid}/assets/{aid}/file")
+def api_asset_file(pid: str, aid: str):
+    proj = _get(pid)
+    asset = next((a for a in proj.assets if a.id == aid), None)
+    if not asset:
+        raise HTTPException(404)
+    p = abs_path(pid, asset.path)
+    if not p or not p.exists():
+        raise HTTPException(404)
+    return FileResponse(p)
+
+
+@app.post("/api/projects/{pid}/assets/{aid}/analyze")
+def api_reanalyze(pid: str, aid: str):
+    proj = _get(pid)
+    asset = next((a for a in proj.assets if a.id == aid), None)
+    if not asset:
+        raise HTTPException(404)
+    # 分析可能耗时，锁外做
+    analysis = None
+    if asset.kind == "video":
+        analysis = analyzer.analyze_video(abs_path(pid, asset.path))
+    with store.project_lock(pid):
+        proj = _get(pid)
+        asset = next((a for a in proj.assets if a.id == aid), None)
+        if not asset:
+            raise HTTPException(404)
+        if analysis is not None:
+            asset.analysis = analysis
+        asset.tags = analyzer.auto_tag_asset(asset)
+        save_project(proj)
+        return {"asset": asset.model_dump()}
+
+
+@app.post("/api/projects/{pid}/analyze-all")
+def api_analyze_all(pid: str):
+    proj = _get(pid)
+    analyses = {}
+    for asset in proj.assets:
+        if asset.kind == "video":
+            try:
+                analyses[asset.id] = analyzer.analyze_video(abs_path(pid, asset.path))
+            except Exception:
+                pass
+    with store.project_lock(pid):
+        proj = _get(pid)
+        for asset in proj.assets:
+            if asset.id in analyses:
+                asset.analysis = analyses[asset.id]
+            asset.tags = analyzer.auto_tag_asset(asset)
+        save_project(proj)
+        return {"assets": [a.model_dump() for a in proj.assets]}
+
+
+def _describe_assets_batch(pid: str, asset_ids: list[str] | None = None, force: bool = False) -> tuple[int, list]:
+    """批量调用视觉 API 识别素材画面内容（网络调用放锁外，写回放锁内）。"""
+    proj = _get(pid)
+    targets = [
+        a for a in proj.assets
+        if a.kind in ("image", "video")
+        and (asset_ids is None or a.id in asset_ids)
+        and (force or not (a.caption or "").strip())
+    ]
+    if not targets:
+        return 0, proj.assets
+    results: dict[str, dict] = {}
+    for a in targets:
+        p = abs_path(pid, a.path)
+        if not p or not p.exists():
+            continue
+        vres = vision.describe_asset(p, a.kind, a.duration)
+        if vres:
+            results[a.id] = vres
+    with store.project_lock(pid):
+        fresh = _get(pid)
+        for a in fresh.assets:
+            vres = results.get(a.id)
+            if vres:
+                a.caption = vres.get("caption", "")
+                a.vision_meta = vres
+                if vres.get("tags"):
+                    a.tags = list(dict.fromkeys((a.tags or []) + vres["tags"]))
+        save_project(fresh)
+        return len(results), fresh.assets
+
+
+@app.post("/api/projects/{pid}/assets/describe-all")
+def api_describe_all_assets(pid: str, body: dict = None):
+    """使用视觉 API 识别项目中所有图片/视频的画面内容。"""
+    if not providers.is_vision_ready():
+        raise HTTPException(400, "未配置视觉理解模型：请到右上角 ⚙ 设置中配置支持视觉的模型（如通义 Qwen-VL / 豆包视觉 / GPT-4o）")
+    force = bool((body or {}).get("force", False))
+    count, assets = _describe_assets_batch(pid, force=force)
+    return {"described": count, "assets": [a.model_dump() for a in assets]}
+
+
+@app.post("/api/projects/{pid}/assets/{aid}/describe")
+def api_describe_single_asset(pid: str, aid: str):
+    """重新识别单个素材的画面内容。"""
+    if not providers.is_vision_ready():
+        raise HTTPException(400, "未配置视觉理解模型")
+    count, assets = _describe_assets_batch(pid, asset_ids=[aid], force=True)
+    asset = next((a for a in assets if a.id == aid), None)
+    if not asset:
+        raise HTTPException(404, "素材不存在")
+    return {"described": count, "asset": asset.model_dump()}
+
+
+# ----------------------------- 文案 -----------------------------
+
+@app.post("/api/projects/{pid}/script/generate")
+def api_generate_script(pid: str, req: GenerateScriptRequest):
+    _get(pid)
+    text, source = script_gen.generate_script(req.topic, req.audience, req.tone, req.duration,
+                                              req.extra, req.source)
+    with store.project_lock(pid):
+        proj = _get(pid)
+        proj.topic = req.topic
+        proj.script = text
+        proj.ai_script_source = source
+        proj.segments = []
+        save_project(proj)
+    return {"script": text, "source": source, "sentences": script_gen.split_sentences(text),
+            "estimate_duration": script_gen.estimate_duration(text)}
+
+
+@app.post("/api/projects/{pid}/script/estimate")
+def api_estimate(pid: str, body: dict):
+    text = body.get("text", "")
+    return {"duration": script_gen.estimate_duration(text),
+            "sentences": script_gen.split_sentences(text)}
+
+
+# ----------------------------- 配音 -----------------------------
+
+def _synthesize_segments(pid: str, texts: list[str], voice: str, rate: str,
+                         old_segments: list[ScriptSegment], force: bool = False,
+                         on_progress=None) -> list[ScriptSegment]:
+    """为若干句文案生成分镜配音：同文同音色且文件存在时复用旧配音，否则重新合成。
+
+    返回的每个分镜 audio_voice/audio_rate 记录生成参数，换音色/语速时会自动重做。
+    on_progress(i, total, text) 可选，用于上报逐句进度。
+    """
+    adir = audio_dir(pid)
+    adir.mkdir(parents=True, exist_ok=True)
+    old_by_text: dict[str, ScriptSegment] = {}
+    for s in old_segments:
+        old_by_text.setdefault(s.text, s)
+    def _content_path(src: Path) -> Path:
+        """按内容哈希命名配音文件，同文同音色天然去重，也避免按序号命名被后续镜头覆盖。"""
+        import hashlib
+        h = hashlib.sha1(src.read_bytes()).hexdigest()[:12]
+        return adir / f"{h}.wav"
+
+    out: list[ScriptSegment] = []
+    total = max(1, len(texts))
+    for i, text in enumerate(texts):
+        if on_progress:
+            on_progress(i, total, text)
+        sid = f"seg{i:02d}"
+        prev = old_by_text.get(text)
+        reuse = False
+        if prev and not force and tts.audio_is_reusable(prev.model_dump(), voice, rate):
+            ap = abs_path(pid, prev.audio_path)
+            reuse = bool(ap and ap.exists())
+        if reuse:
+            seg = prev.model_copy(deep=True)
+            seg.id = sid
+            src = abs_path(pid, prev.audio_path)
+            try:
+                dst = _content_path(src)
+                if not dst.exists():
+                    dst.write_bytes(src.read_bytes())
+                seg.audio_path = str(dst.relative_to(project_dir(pid)))
+            except Exception:
+                pass
+            out.append(seg)
+            continue
+        r = tts.synthesize_segment(text, voice, rate, adir, sid)
+        wav = Path(r["audio_path"])
+        try:
+            dst = _content_path(wav)
+            if dst != wav:
+                wav.replace(dst)
+                wav = dst
+        except Exception:
+            pass
+        out.append(ScriptSegment(
+            id=sid, text=text,
+            audio_path=str(wav.relative_to(project_dir(pid))),
+            audio_duration=r["duration"], subtitle_chunks=r["chunks"],
+            audio_voice=voice, audio_rate=rate,
+        ))
+    _cleanup_orphan_audio(pid, out)
+    return out
+
+
+def _cleanup_orphan_audio(pid: str, segs: list[ScriptSegment], force: bool = False) -> None:
+    """删除 audio/ 下不再被任何分镜引用的配音文件（换音色/改文案后留下的旧文件）。
+
+    任务进行中时跳过（除非 force）：后台 TTS 刚生成的新 wav 还没写进 segments，
+    此时按旧 segments 清理会误删。
+    """
+    if not force and _active_job_for(pid):
+        return
+    try:
+        adir = audio_dir(pid)
+        keep = {Path(s.audio_path).name for s in segs if s.audio_path}
+        for f in adir.glob("*.wav"):
+            if f.name not in keep:
+                f.unlink(missing_ok=True)
+        for f in adir.glob("*.mp3"):
+            if f.name not in keep:
+                f.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+@app.post("/api/projects/{pid}/tts")
+def api_tts(pid: str, body: dict = None):
+    """按当前文案拆句并合成配音，返回分镜列表（带字幕时间轴）。"""
+    body = body or {}
+    proj = _get(pid)
+    script_text = body["script"] if body.get("script") is not None else proj.script
+    if not str(script_text).strip():
+        raise HTTPException(400, "文案为空")
+    voice = body.get("voice") or proj.voice
+    rate = body.get("rate") or proj.voice_rate
+    force = bool(body.get("force", False))
+    sentences = script_gen.split_sentences(script_text)
+    # TTS 耗时放锁外执行，避免长时间阻塞同项目的读写接口
+    segs = _synthesize_segments(pid, sentences, voice, rate, proj.segments, force)
+    with store.project_lock(pid):
+        fresh = _get(pid)
+        fresh.script = script_text
+        fresh.voice, fresh.voice_rate = voice, rate
+        fresh.segments = segs
+        save_project(fresh)
+        return {"segments": [s.model_dump() for s in fresh.segments]}
+
+
+@app.get("/api/projects/{pid}/segments/{sid}/audio")
+def api_seg_audio(pid: str, sid: str):
+    proj = _get(pid)
+    seg = next((s for s in proj.segments if s.id == sid), None)
+    if not seg or not seg.audio_path:
+        raise HTTPException(404)
+    p = abs_path(pid, seg.audio_path)
+    if not p or not p.exists():
+        raise HTTPException(404)
+    return FileResponse(p)
+
+
+@app.post("/api/projects/{pid}/bgm")
+async def api_upload_bgm(pid: str, file: UploadFile = File(...)):
+    """上传背景音乐并写入主题配置。"""
+    _get(pid)
+    name = file.filename or "bgm.mp3"
+    kind = store.guess_kind(name)
+    if kind != "audio":
+        raise HTTPException(400, "请上传音频文件（mp3/wav/m4a）")
+    d = project_dir(pid) / "bgm"
+    d.mkdir(exist_ok=True)
+    ext = Path(name).suffix.lower() or ".mp3"
+    dst = d / f"{new_id('bgm')}{ext}"
+    await _save_upload_stream(file, dst, max_bytes=50 * 1024 * 1024)
+    with store.project_lock(pid):
+        proj = _get(pid)
+        theme = get_theme(proj.theme_id, proj.theme)
+        theme.bgm = str(dst.relative_to(project_dir(pid)))
+        proj.theme = {**(proj.theme or {}), "bgm": theme.bgm}
+        save_project(proj)
+    # 清理早期上传的旧 BGM 文件（保留最近 5 个）
+    try:
+        files = sorted(d.glob("*"), key=lambda f: f.stat().st_mtime, reverse=True)
+        for f in files[5:]:
+            if f != dst:
+                f.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return {"bgm": theme.bgm, "name": name,
+            "url": f"/api/projects/{pid}/bgm/{dst.name}"}
+
+
+@app.get("/api/projects/{pid}/bgm-file")
+def api_get_bgm_file(pid: str):
+    """获取当前项目主题的背景音乐。"""
+    proj = _get(pid)
+    theme = get_theme(proj.theme_id, proj.theme)
+    if not theme.bgm:
+        raise HTTPException(404)
+    if theme.bgm in ("random", "auto") or str(theme.bgm).startswith("output"):
+        p = bgm.resolve_track(theme.bgm)
+    else:
+        p = abs_path(pid, theme.bgm)
+    if not p or not p.exists():
+        raise HTTPException(404)
+    return FileResponse(p)
+
+
+@app.get("/api/projects/{pid}/bgm/{name}")
+def api_get_bgm(pid: str, name: str):
+    _get(pid)
+    p = project_dir(pid) / "bgm" / Path(name).name
+    if not p.exists():
+        raise HTTPException(404)
+    return FileResponse(p)
+
+
+@app.post("/api/projects/{pid}/preview/voice")
+def api_preview_voice(pid: str, body: dict):
+    """试听一句（不落盘到项目分镜）。"""
+    _get(pid)
+    text = (body.get("text") or "").strip()
+    voice = body.get("voice") or "zh-CN-XiaoxiaoNeural"
+    rate = body.get("rate") or "+0%"
+    if not text:
+        raise HTTPException(400, "text 为空")
+    d = project_dir(pid) / "preview"
+    d.mkdir(exist_ok=True)
+    name = f"pv_{new_id()}.wav"
+    try:
+        r = tts.synthesize_segment(text[:120], voice, rate, d, name[:-4])
+        # 只保留最近 10 个试听文件
+        try:
+            files = sorted(d.glob("*"), key=lambda f: f.stat().st_mtime, reverse=True)
+            for f in files[10:]:
+                f.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return {"audio_url": f"/api/projects/{pid}/preview/{name}", "duration": r["duration"]}
+    except Exception as e:
+        raise HTTPException(500, str(e))
+
+
+@app.get("/api/projects/{pid}/preview/{name}")
+def api_preview_file(pid: str, name: str):
+    _get(pid)
+    p = project_dir(pid) / "preview" / Path(name).name
+    if not p.exists():
+        raise HTTPException(404)
+    return FileResponse(p)
+
+
+# ----------------------------- 分镜 -----------------------------
+
+@app.post("/api/projects/{pid}/match")
+def api_match(pid: str, body: dict = None):
+    """为分镜自动匹配素材（保留已指定且有效的 asset_id）。"""
+    with store.project_lock(pid):
+        proj = _get(pid)
+        if not proj.segments:
+            raise HTTPException(400, "还没有配音分镜，请先生成配音")
+        valid = {a.id for a in proj.assets}
+        segs = [s.model_dump() for s in proj.segments]
+        for s in segs:
+            if s.get("asset_id") not in valid:
+                s["asset_id"] = None
+        from .matcher import match_segments
+        todo = [s for s in segs if not s.get("asset_id")]
+        if todo:
+            matched = match_segments(todo, proj.assets)
+            # match_segments 内部按顺序填充 asset_id
+            mi = 0
+            for s in segs:
+                if not s.get("asset_id"):
+                    m = matched[mi]
+                    mi += 1
+                    s["asset_id"] = m.get("asset_id")
+                    s["asset_start"] = m.get("asset_start", 0.0)
+                    s["match_reason"] = m.get("match_reason", "")
+                    s["keywords"] = m.get("keywords", [])
+        proj.segments = [ScriptSegment(**s) for s in segs]
+        save_project(proj)
+        return {"segments": [s.model_dump() for s in proj.segments]}
+
+
+@app.post("/api/projects/{pid}/segments")
+def api_update_segments(pid: str, body: dict):
+    with store.project_lock(pid):
+        proj = _get(pid)
+        segs = body.get("segments")
+        if not isinstance(segs, list):
+            raise HTTPException(400)
+        old = {s.id: s for s in proj.segments}
+        new_segs = []
+        for s in segs:
+            sid = s.get("id") or new_id("s")
+            base = old[sid].model_dump() if sid in old else {}
+            base.update(s)
+            if base.get("audio_path") and abs_path(pid, base["audio_path"]) is None:
+                base["audio_path"] = None
+            base["id"] = sid
+            base.setdefault("text", "")
+            base.setdefault("duration", 3.0)
+            new_segs.append(ScriptSegment(**base))
+        proj.segments = new_segs
+        save_project(proj)
+        return {"segments": [s.model_dump() for s in proj.segments]}
+
+
+@app.post("/api/projects/{pid}/segments/add")
+def api_add_segment(pid: str, body: dict = None):
+    """为粗剪模式创建空分镜（无文案），或手动添加分镜。"""
+    with store.project_lock(pid):
+        body = body or {}
+        proj = _get(pid)
+        count = int(body.get("count") or 4)
+        asset_ids = body.get("asset_ids")
+        assets = [a for a in proj.assets if (not asset_ids or a.id in asset_ids) and a.kind in ("video", "image")]
+        new_segs = list(proj.segments)
+        for i in range(count):
+            a = assets[i % len(assets)] if assets else None
+            dur = float(body.get("duration") or 3.5)
+            start = 0.0
+            if a and a.kind == "video":
+                hl = (a.analysis or {}).get("highlights") or []
+                h = hl[0] if hl else None
+                if h:
+                    start = float(h.get("start", 0.0))
+                    dur = min(dur, float(h.get("end", dur)) - start) if h.get("end", 0) > start else dur
+            new_segs.append(ScriptSegment(
+                id=f"seg{len(new_segs):02d}", text="", asset_id=a.id if a else None,
+                asset_start=start, duration=round(dur, 2), title="", effect="kenburns",
+            ))
+        proj.segments = new_segs
+        save_project(proj)
+        return {"segments": [s.model_dump() for s in proj.segments]}
+
+
+# ----------------------------- 预览帧 -----------------------------
+
+@app.get("/api/projects/{pid}/preview-frame")
+def api_preview_frame(pid: str, t: float = 1.0, seg: str = "", v: int = 0):
+    """合成一帧预览图（片头卡/分镜帧/占位），返回 PNG。"""
+    from fastapi.responses import Response
+    import io
+
+    proj = _get(pid)
+    theme = get_theme(proj.theme_id, proj.theme)
+    W, H = theme.width, theme.height
+    img = None
+    if seg == "__intro__":
+        img = render.make_card(theme, theme.intro_title or proj.topic or proj.name,
+                               subtitle=theme.intro_sub or "AI 文案 · 智能配音 · 自动剪辑",
+                               badge=theme.intro_badge or "AUTO VIDEO", kind="intro")
+    elif seg == "__outro__":
+        img = render.make_card(theme, theme.outro_text or "谢谢观看", subtitle=theme.watermark or proj.name,
+                               cta=theme.outro_cta or "点赞 · 收藏 · 关注", kind="outro")
+    else:
+        s = next((x for x in proj.segments if x.id == seg), None) if seg else (proj.segments[0] if proj.segments else None)
+        if s:
+            asset = next((a for a in proj.assets if a.id == s.asset_id), None)
+            if asset and asset.kind in ("video", "image"):
+                ap = abs_path(pid, asset.path)
+                img = render._extract_preview_frame(ap, asset.kind, float(s.asset_start or 0), W, H)
+            else:
+                img = render.make_placeholder(theme, s.text)
+        else:
+            img = render.make_placeholder(theme, proj.topic or proj.script[:40] or proj.name)
+    if img is None:
+        img = render.make_placeholder(theme, proj.name)
+    # 缩放到预览大小
+    img.thumbnail((960, 960))
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="JPEG", quality=88)
+    return Response(content=buf.getvalue(), media_type="image/jpeg")
+
+
+# ----------------------------- 渲染任务 -----------------------------
+
+JOBS_MAX = 60  # 内存里最多保留的任务记录数（超出时清理最早结束的）
+
+
+def _prune_jobs() -> None:
+    """清理已完成/失败且最旧的任务记录，避免 JOBS 表无限增长。"""
+    with JOBS_LOCK:
+        if len(JOBS) <= JOBS_MAX:
+            return
+        finished = [j for j in JOBS.values() if j.get("status") in ("done", "error", "cancelled")]
+        finished.sort(key=lambda j: j.get("created_at", 0))
+        for j in finished[: len(JOBS) - JOBS_MAX]:
+            JOBS.pop(j["job_id"], None)
+
+
+def _active_job_for(pid: str) -> dict | None:
+    """同一项目已有排队/运行中的任务时返回它（防止重复提交）。"""
+    with JOBS_LOCK:
+        for j in list(JOBS.values()):
+            if j.get("project_id") == pid and j.get("status") in ("queued", "running"):
+                return j
+    return None
+
+
+def _get_job(job_id: str) -> dict | None:
+    with JOBS_LOCK:
+        return JOBS.get(job_id)
+
+
+class JobCancelled(Exception):
+    """任务被用户取消。"""
+
+
+def _progress_cb(job: dict):
+    def cb(info: dict):
+        cancel.check()  # 任务被取消时抛 cancel.Cancelled
+        job["progress"] = info.get("progress", job.get("progress", 0))
+        job["stage"] = info.get("stage", "")
+        job["detail"] = info.get("detail", "")
+        job["logs"] = info.get("log", [])
+    return cb
+
+
+def _start_job(pid: str, target, *args, meta: dict | None = None) -> dict:
+    """创建一个后台任务并在线程中执行 target(job, *args)。
+
+    target 负责：把 job["status"] 置为 running，并通过 _progress_cb(job) 上报进度，
+    正常结束时填写 job["result"]；异常时由本函数统一置为 error。
+    若同项目已有进行中的任务则直接复用。
+    """
+    with JOBS_LOCK:
+        existing = None
+        for j in JOBS.values():
+            if j.get("project_id") == pid and j.get("status") in ("queued", "running"):
+                existing = j
+                break
+        if existing:
+            return {"job_id": existing["job_id"], "status": existing["status"], "reused": True}
+        job_id = new_id("j")
+        ev = threading.Event()
+        job = {"job_id": job_id, "project_id": pid, "status": "queued",
+               "progress": 0.0, "stage": "排队中", "detail": "", "logs": [],
+               "result": None, "error": None, "created_at": time.time(),
+               "_cancel_event": ev}
+        if meta:
+            job.update(meta)
+        JOBS[job_id] = job
+
+    def runner():
+        cancel.set_event(ev)
+        try:
+            cancel.check()
+            job["status"] = "running"
+            target(job, *args)
+            cancel.check()
+            job["progress"] = 1.0
+            job["stage"] = "完成"
+            job["status"] = "done"
+        except (JobCancelled, cancel.Cancelled):
+            job["status"] = "cancelled"
+            job["stage"] = "已取消"
+            job["error"] = None
+        except Exception as e:
+            import traceback
+            job["status"] = "error"
+            job["error"] = str(e)
+            job["traceback"] = traceback.format_exc()[-2000:]
+            job["stage"] = "失败"
+        finally:
+            cancel.set_event(None)
+            with JOBS_LOCK:
+                job.pop("_cancel_event", None)
+            _prune_jobs()
+
+    threading.Thread(target=runner, daemon=True).start()
+    return {"job_id": job_id, "status": "queued"}
+
+
+def _run_render_job(job: dict, pid: str, req: RenderRequest):
+    proj = load_project(pid)
+    job["stage"] = "开始"
+    res = render.render_project(proj, render.Progress(_progress_cb(job)), quality=req.quality,
+                                mode=req.mode, force_tts=req.force_tts)
+    job["result"] = res
+
+
+@app.post("/api/projects/{pid}/render")
+def api_render(pid: str, req: RenderRequest):
+    _get(pid)
+    return _start_job(pid, _run_render_job, pid, req)
+
+
+@app.get("/api/jobs/{job_id}")
+def api_job(job_id: str):
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if not job:
+            raise HTTPException(404, "任务不存在")
+        return {k: v for k, v in job.items() if not k.startswith("_")}
+
+
+# ----------------------------- 房产一键生成 -----------------------------
+
+def _build_property_seg_defs(info: dict, assets: list, use_llm: bool = True) -> tuple[list[dict], str]:
+    """按房源信息 + 素材生成逐镜口播草稿（本地模板或 LLM 改写）。"""
+    try:
+        seg_defs = realestate.build_property_script(info, assets)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if not seg_defs:
+        raise HTTPException(400, "没有可用的房源照片或视频")
+    source = "local"
+    if use_llm and providers.is_llm_ready():
+        rewritten = script_gen.llm_rewrite_property(info, [sd["text"] for sd in seg_defs])
+        if rewritten and len(rewritten) == len(seg_defs):
+            for sd, line in zip(seg_defs, rewritten):
+                sd["text"] = line
+            source = "llm"
+    return seg_defs, source
+
+
+@app.post("/api/projects/{pid}/property-info")
+def api_property_info(pid: str, body: dict = None):
+    """保存房源信息（用于前端回显与再次生成）。"""
+    with store.project_lock(pid):
+        proj = _get(pid)
+        body = body or {}
+        info = body.get("property") if isinstance(body.get("property"), dict) else body
+        proj.settings = {**(proj.settings or {}), "property": info}
+        save_project(proj)
+        return {"ok": True, "property": proj.settings["property"]}
+
+
+@app.post("/api/projects/{pid}/script-preview")
+def api_script_preview(pid: str, body: dict = None):
+    """只生成口播文案草稿（不配音、不渲染），供用户先看/改，确认后再生成视频。"""
+    body = body or {}
+    proj = _get(pid)
+    assets = [a for a in proj.assets if a.kind in ("video", "image")]
+    if not assets:
+        raise HTTPException(400, "请先上传房源照片或视频")
+    info = body.get("property") or {}
+    seg_defs, script_source = _build_property_seg_defs(info, assets, body.get("use_llm", True))
+    by_id = {a.id: a for a in proj.assets}
+    out = []
+    for sd in seg_defs:
+        a = by_id.get(sd["asset_id"])
+        out.append({"asset_id": sd["asset_id"], "text": sd["text"], "title": sd.get("title", ""),
+                    "asset_name": a.name if a else "", "room": getattr(a, "room", None) or "",
+                    "thumb_url": f"/api/projects/{pid}/assets/{sd['asset_id']}/thumb" if a and a.thumb else None})
+    with store.project_lock(pid):
+        fresh = _get(pid)
+        fresh.settings = {**(fresh.settings or {}), "property": info}
+        save_project(fresh)
+    return {"lines": out, "script_source": script_source}
+
+
+@app.post("/api/projects/{pid}/storyboard-preview")
+def api_storyboard_preview(pid: str, body: dict = None):
+    """通用分镜预览：支持视觉 API 识别画面 + AI 导演智能编排，以及本地顺序/语义回退。"""
+    from collections import defaultdict
+    from .matcher import match_segments, pick_segment_start
+
+    body = body or {}
+    proj = _get(pid)
+    visual = [a for a in proj.assets if a.kind in ("video", "image")]
+    if not visual:
+        raise HTTPException(400, "请先上传图片或视频素材")
+
+    mode = (body.get("mode") or "text").strip()
+    script_text = (body.get("script") or "").strip()
+    topic = (body.get("topic") or "").strip()
+    audience = (body.get("audience") or "").strip()
+    tone = (body.get("tone") or "专业、自然、有感染力").strip()
+    duration = max(10, min(300, int(body.get("duration") or 30)))
+    extra = (body.get("extra") or "").strip()
+    match_mode = (body.get("match_mode") or "ai_director").strip()
+
+    if mode == "text" and not script_text:
+        raise HTTPException(400, "请输入或上传文字介绍，或切换到「AI 自动生成」")
+    if mode == "ai" and not topic and not script_text:
+        raise HTTPException(400, "请填写视频主题或要点")
+
+    # 1) AI 导演模式：若配置了视觉模型，先补齐尚未识别的画面描述，再由大模型基于画面内容做导演编排
+    directed_by_ai = False
+    if match_mode == "ai_director" and providers.is_llm_ready():
+        if providers.is_vision_ready() and any(not (a.caption or "").strip() for a in visual):
+            try:
+                _, updated_assets = _describe_assets_batch(pid, force=False)
+                visual = [a for a in updated_assets if a.kind in ("video", "image")]
+            except Exception:
+                pass
+        directed = vision.direct_storyboard(
+            visual,
+            mode=mode,
+            script=script_text,
+            topic=topic or script_text[:60],
+            tone=tone,
+            duration=duration,
+            extra=extra,
+        )
+        if directed and directed.get("shots"):
+            by_id = {a.id: a for a in visual}
+            out = []
+            for sh in directed["shots"]:
+                a = by_id.get(sh["asset_id"]) or visual[0]
+                out.append({
+                    "asset_id": a.id,
+                    "asset_start": float(sh.get("asset_start") or 0.0),
+                    "text": sh["text"],
+                    "title": sh.get("title", ""),
+                    "effect": sh.get("effect", "kenburns"),
+                    "transition": sh.get("transition", "fade"),
+                    "reason": sh.get("reason", ""),
+                    "asset_name": a.name,
+                    "caption": a.caption or "",
+                    "kind": a.kind,
+                    "thumb_url": f"/api/projects/{pid}/assets/{a.id}/thumb" if a.thumb else None,
+                })
+            script_text = directed["script"]
+            script_source = directed["script_source"]
+            directed_by_ai = True
+            with store.project_lock(pid):
+                fresh = _get(pid)
+                if topic:
+                    fresh.topic = topic
+                fresh.script = script_text
+                fresh.ai_script_source = script_source
+                save_project(fresh)
+            return {
+                "lines": out,
+                "script": script_text,
+                "script_source": script_source,
+                "directed_by_ai": directed_by_ai,
+            }
+
+    # 2) 本地 / 传统模式回退
+    if mode == "ai":
+        gen_topic = topic or script_text[:60]
+        gen_extra = extra or (f"参考介绍：{script_text}" if (topic and script_text) else "")
+        script_text, script_source = script_gen.generate_script(
+            gen_topic, audience, tone, duration, gen_extra, source="auto"
+        )
+    else:
+        script_source = (body.get("script_source") or "user").strip()
+
+    sentences = script_gen.split_sentences(script_text)
+    if not sentences:
+        raise HTTPException(400, "文案拆句后为空，请检查文字内容")
+
+    by_id = {a.id: a for a in visual}
+    out: list[dict] = []
+
+    if match_mode == "semantic" and len(visual) > 1:
+        raw_segs = [{"id": f"seg{i:02d}", "text": s, "duration": script_gen.estimate_duration(s)}
+                    for i, s in enumerate(sentences)]
+        matched = match_segments(raw_segs, visual)
+        for i, m in enumerate(matched):
+            a = by_id.get(m.get("asset_id")) or visual[0]
+            out.append({
+                "asset_id": a.id,
+                "asset_start": float(m.get("asset_start") or 0.0),
+                "text": m["text"],
+                "title": "",
+                "effect": ["zoom_in", "kenburns", "zoom_out"][i % 3],
+                "transition": "fade",
+                "reason": m.get("match_reason", ""),
+                "asset_name": a.name,
+                "caption": a.caption or "",
+                "kind": a.kind,
+                "thumb_url": f"/api/projects/{pid}/assets/{a.id}/thumb" if a.thumb else None,
+            })
+    else:
+        # 按用户上传/拖拽的顺序均匀分配句子到各个素材，视频自动选不重叠入点
+        used_ranges: dict[str, list[tuple[float, float]]] = defaultdict(list)
+        n_sent = len(sentences)
+        n_vis = len(visual)
+        for i, s in enumerate(sentences):
+            vis_idx = min(n_vis - 1, int(i * n_vis / n_sent))
+            a = visual[vis_idx]
+            need = script_gen.estimate_duration(s)
+            start = 0.0
+            if a.kind == "video" and a.duration > 0:
+                start, _ = pick_segment_start(a, need, used_ranges[a.id])
+                used_ranges[a.id].append((start, start + need))
+            out.append({
+                "asset_id": a.id,
+                "asset_start": start,
+                "text": s,
+                "title": "",
+                "effect": (a.vision_meta or {}).get("suggested_effect") or ["zoom_in", "kenburns", "zoom_out"][i % 3],
+                "transition": "fade",
+                "reason": "按素材顺序分配",
+                "asset_name": a.name,
+                "caption": a.caption or "",
+                "kind": a.kind,
+                "thumb_url": f"/api/projects/{pid}/assets/{a.id}/thumb" if a.thumb else None,
+            })
+
+    with store.project_lock(pid):
+        fresh = _get(pid)
+        if topic:
+            fresh.topic = topic
+        fresh.script = script_text
+        fresh.ai_script_source = script_source
+        save_project(fresh)
+
+    return {"lines": out, "script": script_text, "script_source": script_source, "directed_by_ai": directed_by_ai}
+
+
+def _auto_build_prepare(pid: str, body: dict) -> tuple[dict, list[dict], str, int]:
+    """auto-build 的同步准备阶段：支持通用视频（上传文字/AI文案）与房产模板，网络耗时放锁外。"""
+    proj = _get(pid)
+    assets = [a for a in proj.assets if a.kind in ("video", "image")]
+    if not assets:
+        raise HTTPException(400, "请先上传图片或视频素材")
+    info = body.get("property") or {}
+    is_property = bool((info.get("community") or "").strip())
+    orientation = body.get("orientation") or "horizontal"
+
+    script_lines = body.get("script_lines")
+    script_source = (body.get("script_source") or ("user" if script_lines else "local")).strip()
+    if script_lines:
+        by_asset = {a.id: a for a in assets}
+        seg_defs = []
+        for ln in script_lines:
+            txt = str(ln.get("text") or "").strip()
+            aid = ln.get("asset_id")
+            if not txt or aid not in by_asset:
+                continue
+            seg_defs.append({
+                "asset_id": aid,
+                "asset_start": float(ln.get("asset_start") or 0.0),
+                "text": txt,
+                "title": str(ln.get("title") or "").strip(),
+                "effect": str(ln.get("effect") or "").strip(),
+                "transition": str(ln.get("transition") or "").strip(),
+            })
+        if not seg_defs:
+            raise HTTPException(400, "文案为空：请至少保留一句口播")
+        # 房产模式下：若用户删掉了结尾那句，把缺失的结尾信息（总价/电话）补到最后一句
+        if is_property:
+            price = (info.get("price") or "").strip()
+            phone = (info.get("phone") or "").strip()
+            last = seg_defs[-1]["text"]
+            missing_bits = []
+            if price and price not in last:
+                missing_bits.append(f"总价{price}万" if not re.search(r"[万wW元]", price) else f"总价{price}")
+            if phone and phone not in last:
+                missing_bits.append(f"看房请联系{phone}")
+            if missing_bits:
+                seg_defs[-1]["text"] = last.rstrip("。！!") + "。" + "，".join(missing_bits) + "，欢迎预约。"
+    elif is_property:
+        seg_defs, script_source = _build_property_seg_defs(info, assets, body.get("use_llm", True))
+    else:
+        # 通用模式：直接传 script 或 topic 也可一键出片
+        raw_script = (body.get("script") or proj.script or "").strip()
+        if not raw_script:
+            topic = (body.get("title") or body.get("topic") or proj.topic or proj.name or "视频介绍").strip()
+            raw_script, script_source = script_gen.generate_script(topic, source="auto")
+        sentences = script_gen.split_sentences(raw_script)
+        if not sentences:
+            raise HTTPException(400, "请先输入文字介绍或生成文案")
+        n_sent, n_vis = len(sentences), len(assets)
+        seg_defs = [{
+            "asset_id": assets[min(n_vis - 1, int(i * n_vis / n_sent))].id,
+            "asset_start": 0.0,
+            "text": s,
+            "title": "",
+        } for i, s in enumerate(sentences)]
+
+    # 在线素材 b-roll（仅房产模式或显式开启时）
+    broll_assets: list = []
+    stock_cfg = load_settings().get("stock", {})
+    if body.get("auto_broll", stock_cfg.get("auto_broll")) and (stock_cfg.get("pexels_key") or stock_cfg.get("pixabay_key")):
+        try:
+            broll_assets = stock.auto_add_broll(pid, [], info, int(stock_cfg.get("auto_broll_count") or 3))
+            if broll_assets:
+                broll_defs = [{"asset_id": a.id, "asset_start": 0.0, "text": "周边环境和细节画面也很加分。", "title": ""} for a in broll_assets]
+                seg_defs = [seg_defs[0]] + broll_defs + seg_defs[1:]
+        except Exception:
+            broll_assets = []
+    broll_added = len(broll_assets)
+
+    with store.project_lock(pid):
+        proj = _get(pid)
+        if broll_assets:
+            proj.assets.extend(broll_assets)
+        # 主题配置
+        default_theme = (
+            ("estate_vertical" if orientation == "vertical" else "estate_warm")
+            if is_property else
+            ("vertical_vlog" if orientation == "vertical" else "tech_dark")
+        )
+        theme_id = body.get("theme_id") or default_theme
+        proj.theme_id = theme_id
+        transition = body.get("transition") or "fade"
+
+        if is_property:
+            sub_parts = [p for p in (info.get("layout") or "", realestate._norm_area(info.get("area") or "")) if p]
+            price_txt = realestate._norm_price(info.get("price") or "")
+            outro_parts = [info.get("community") or "房源实景"]
+            if price_txt:
+                outro_parts.append(f"总价 {price_txt}")
+            outro_parts.append("欢迎预约看房")
+            intro_title = body.get("title") or info.get("community") or proj.name or "房源实景"
+            intro_sub = " · ".join(sub_parts)
+            intro_badge = "房源实景" if orientation != "vertical" else "实景看房"
+            outro_text = " · ".join(outro_parts)
+            outro_cta = f"看房电话 {info['phone']}" if info.get("phone") else "私信预约看房"
+            watermark = info.get("agent") or ""
+        else:
+            intro_title = (body.get("title") or proj.topic or proj.name or "精彩呈现").strip()
+            intro_sub = (body.get("subtitle") or "").strip()
+            intro_badge = (body.get("badge") or "AI VIDEO").strip()
+            outro_text = (body.get("outro_text") or "感谢观看").strip()
+            outro_cta = (body.get("outro_cta") or "点赞 · 收藏 · 关注").strip()
+            watermark = (body.get("watermark") or "").strip()
+
+        theme_over: dict = {
+            "show_avatar": bool(body.get("avatar", False)),
+            "intro": bool(body.get("intro", True)),
+            "outro": bool(body.get("outro", True)),
+            "intro_title": intro_title,
+            "intro_sub": intro_sub,
+            "intro_badge": intro_badge,
+            "outro_text": outro_text,
+            "outro_cta": outro_cta,
+            "watermark": watermark,
+            "transition": transition,
+        }
+        if "bgm" in body:
+            b = body.get("bgm")
+            if b in ("", "none", None):
+                theme_over["bgm"] = "none"
+            elif b in ("auto", "random"):
+                theme_over["bgm"] = "random"
+            elif str(b).startswith("output") or abs_path(pid, str(b)) is not None:
+                theme_over["bgm"] = b
+            else:
+                theme_over["bgm"] = "none"
+        proj.theme = {**(proj.theme or {}), **theme_over}
+        new_settings = {k: v for k, v in (proj.settings or {}).items() if k not in ("timeline", "variants")}
+        if info:
+            new_settings["property"] = info
+        proj.settings = new_settings
+        proj.avatar = {**(proj.avatar or {}), "enabled": bool(body.get("avatar", False)),
+                       "style": body.get("avatar_style") or "professional"}
+        save_project(proj)
+        return info, seg_defs, script_source, broll_added
+
+
+def _run_auto_build_job(job: dict, pid: str, body: dict, seg_defs: list[dict], script_source: str):
+    """后台执行：逐句 TTS → 写回分镜 → 渲染成片（进度 0.02~0.20 配音，0.20~1.0 渲染）。"""
+    cb = _progress_cb(job)
+    proj0 = _get(pid)
+    voice = body.get("voice") or proj0.voice or "zh-CN-XiaoxiaoNeural"
+    rate = body.get("voice_rate") or body.get("rate") or proj0.voice_rate or "+0%"
+    # 逐句 TTS 放锁外执行（带进度）；同文同音色复用旧配音，换音色/语速自动重做
+    def on_progress(i: int, total: int, text: str):
+        cb({"progress": 0.02 + 0.18 * i / total, "stage": "配音",
+            "detail": f"合成第 {i + 1}/{total} 句: {text[:18]}"})
+
+    segs = _synthesize_segments(pid, [sd["text"] for sd in seg_defs], voice, rate,
+                                proj0.segments, on_progress=on_progress)
+    for i, (seg, sd) in enumerate(zip(segs, seg_defs)):
+        seg.asset_id = sd["asset_id"]
+        seg.asset_start = float(sd.get("asset_start") or 0.0)
+        seg.title = sd.get("title", "")
+        seg.transition = sd.get("transition") or body.get("transition") or "fade"
+        seg.effect = sd.get("effect") or ["zoom_in", "kenburns", "zoom_out"][i % 3]
+
+    with store.project_lock(pid):
+        proj = _get(pid)
+        proj.segments = segs
+        proj.script = "\n".join(s.text for s in segs)
+        proj.voice = voice
+        proj.voice_rate = rate
+        proj.ai_script_source = script_source
+        save_project(proj)
+        _cleanup_orphan_audio(pid, segs, force=True)
+
+    # 渲染阶段：把 render_project 的进度映射到 0.20~1.0
+    def render_cb(info: dict):
+        cb({"progress": 0.20 + 0.80 * float(info.get("progress", 0)),
+            "stage": info.get("stage", ""), "detail": info.get("detail", "")})
+
+    proj2 = load_project(pid)
+    res = render.render_project(proj2, render.Progress(render_cb),
+                                quality=body.get("quality") or "standard",
+                                mode=body.get("mode") or "full", force_tts=False)
+    job["result"] = res
+
+
+@app.post("/api/projects/{pid}/auto-build")
+def api_auto_build(pid: str, body: dict = None):
+    """房产一键生成：同步做文案/主题准备，TTS 与渲染在后台任务中完成，立即返回 job_id。"""
+    _get(pid)
+    existing = _active_job_for(pid)
+    if existing:
+        return {"job_id": existing["job_id"], "status": existing["status"], "reused": True}
+    body = body or {}
+    info, seg_defs, script_source, broll_added = _auto_build_prepare(pid, body)
+    job = _start_job(pid, _run_auto_build_job, pid, body, seg_defs, script_source)
+    job.update({"script_source": script_source, "broll_added": broll_added})
+    return job
+
+
+@app.post("/api/projects/{pid}/remix")
+def api_remix(pid: str, body: dict = None):
+    """批量混剪：同一文案/配音，随机转场+随机特效+随机 BGM 生成多版本。"""
+    body = body or {}
+    proj = _get(pid)
+    if not proj.script.strip() and not proj.segments:
+        raise HTTPException(400, "还没有文案或分镜")
+    count = max(1, min(10, int(body.get("count") or 3)))
+    quality = body.get("quality") or "fast"
+    mode = body.get("mode") or "preview"
+
+    def run_remix(job: dict):
+        res = render.render_variants(load_project(pid), count=count, quality=quality,
+                                     mode=mode, progress=render.Progress(_progress_cb(job)))
+        # 把版本列表持久化到项目，刷新页面后仍可下载
+        try:
+            with store.project_lock(pid):
+                pj = load_project(pid)
+                pj.settings = {**(pj.settings or {}), "variants": res.get("variants", [])}
+                save_project(pj)
+        except Exception:
+            pass
+        job["result"] = res
+
+    job = _start_job(pid, run_remix)
+    job["count"] = count
+    return job
+
+
+@app.get("/api/projects/{pid}/variants/{name}")
+def api_variant_file(pid: str, name: str):
+    """下载混剪版本（按文件名）。"""
+    _get(pid)
+    p = project_dir(pid) / "output" / Path(name).name
+    if not p.exists():
+        raise HTTPException(404)
+    return FileResponse(p, media_type="video/mp4")
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+def api_job_cancel(job_id: str):
+    with JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if not job:
+            raise HTTPException(404)
+        job["cancel_requested"] = True
+        ev = job.get("_cancel_event")
+        if ev is not None:
+            ev.set()
+    return {"ok": True}
+
+
+@app.get("/api/projects/{pid}/download")
+def api_download(pid: str):
+    proj = _get(pid)
+    if not proj.output:
+        raise HTTPException(404, "尚未生成成片")
+    p = abs_path(pid, proj.output)
+    if not p or not p.exists():
+        raise HTTPException(404, "成片文件不存在")
+    return FileResponse(p, media_type="video/mp4",
+                        filename=f"{proj.name or 'video'}.mp4")
+
+
+@app.get("/api/projects/{pid}/output")
+def api_output(pid: str):
+    proj = _get(pid)
+    if not proj.output:
+        raise HTTPException(404)
+    p = abs_path(pid, proj.output)
+    if not p or not p.exists():
+        raise HTTPException(404)
+    return FileResponse(p, media_type="video/mp4")
+
+
+# ----------------------------- 静态页面 -----------------------------
+
+@app.get("/health")
+def health():
+    return {"ok": True, "time": time.time()}
+
+
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.get("/")
+def index():
+    return FileResponse(str(STATIC_DIR / "index.html"))

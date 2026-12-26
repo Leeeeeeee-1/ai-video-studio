@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AI 视频生成器</title>
+<link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">🎬</div>
+      <div>
+        <div class="brand-title">AI 视频生成器</div>
+        <div class="brand-sub">传图片/视频 → 传文字或 AI 生成 → 克隆语音出片</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <select id="projectSelect" class="select" title="切换项目"></select>
+      <button class="btn ghost" id="btnRenameProject" title="重命名项目">✎</button>
+      <button class="btn ghost" id="btnDeleteProject" title="删除项目">🗑</button>
+      <button class="btn ghost" id="btnNewProject">＋ 新建</button>
+      <button class="btn ghost" id="btnSettings">⚙ 设置</button>
+    </div>
+  </header>
+
+  <main class="one-page">
+    <!-- 步骤指示 -->
+    <div class="steps-bar">
+      <div class="step-chip active" data-step="1"><b>1</b> 上传素材</div>
+      <div class="step-chip" data-step="2"><b>2</b> 文案与配音</div>
+      <div class="step-chip" data-step="3"><b>3</b> 分镜确认</div>
+      <div class="step-chip" data-step="4"><b>4</b> 生成视频</div>
+    </div>
+
+    <div class="hero-card">
+      <!-- ============ 步骤 1：上传图片或视频 ============ -->
+      <section class="wizard-step" id="wz-1">
+        <div class="wz-head">
+          <h2>上传图片或视频</h2>
+          <div class="btn-row" style="margin-top:0">
+            <button class="btn ghost" id="btnDescribeAll" title="调用视觉 API 识别所有图片/视频内容">🔍 AI 识别画面</button>
+            <span class="muted" id="assetCount">0 个素材</span>
+          </div>
+        </div>
+        <div id="dropzone" class="dropzone">
+          <div class="dz-icon">＋</div>
+          <div class="dz-title">点这里选图片或视频，或直接拖进来</div>
+          <div class="dz-sub">支持 jpg / png / heic / mp4 / mov 等，可一次多选；<b>顺序即视频展示顺序</b>，传完可拖动调整</div>
+          <input type="file" id="fileInput" multiple accept="image/*,video/*,.heic,.heif" hidden>
+        </div>
+        <div class="upload-progress hidden" id="uploadProgress"><div class="up-bar"></div><span></span></div>
+        <div class="asset-grid" id="assetGrid"></div>
+        <div class="empty hidden" id="assetEmpty">还没有素材，先上传几张图片或视频吧</div>
+
+        <details class="stock-box" id="stockBox">
+          <summary>🌐 在线素材：从 Pexels / Pixabay 搜索补充空镜视频（需在设置里填免费 Key）</summary>
+          <div class="stock-search">
+            <input id="stockQuery" placeholder="搜索关键词，如：城市夜景 / 科技办公 / 自然风景">
+            <button class="btn ghost" id="btnStockSearch">搜索</button>
+          </div>
+          <div class="stock-grid" id="stockGrid"></div>
+        </details>
+
+        <div class="wz-foot">
+          <span class="muted">素材顺序可拖动调整；点右上角 ✕ 可删除</span>
+          <button class="btn primary" id="btnNext1">下一步：文案与配音 →</button>
+        </div>
+      </section>
+
+      <!-- ============ 步骤 2：文字介绍 / AI 生成 & 克隆语音 ============ -->
+      <section class="wizard-step hidden" id="wz-2">
+        <div class="wz-head">
+          <h2>文案与配音</h2>
+          <div class="seg-toggle" id="scriptModeToggle">
+            <button class="active" data-mode="text">✍ 输入 / 上传文字</button>
+            <button data-mode="ai">✨ AI 自动生成</button>
+          </div>
+        </div>
+
+        <!-- 文字介绍模式 -->
+        <div id="modeTextBox">
+          <div class="btn-row" style="margin-bottom:8px; justify-content:space-between; align-items:center">
+            <span class="muted">直接粘贴或上传文字介绍（每句自动拆分为一个口播镜头）</span>
+            <div>
+              <button class="btn ghost" id="btnUploadScript">📄 上传文字文件 (.txt / .md / .docx)</button>
+              <input type="file" id="scriptFileInput" accept=".txt,.md,.docx,text/plain,text/markdown,application/vnd.openxmlformats-officedocument.wordprocessingml.document" hidden>
+            </div>
+          </div>
+          <textarea id="fScript" class="script-input" rows="6" placeholder="在这里输入或粘贴你的文字介绍，例如产品亮点、故事旁白、场景介绍…&#10;支持按句号/换行自动拆分成多个镜头。"></textarea>
+        </div>
+
+        <!-- AI 生成模式 -->
+        <div id="modeAiBox" class="hidden">
+          <div class="form-grid">
+            <label>视频主题 / 核心介绍 * <input id="fTopic" placeholder="例如：新款智能手表开箱评测、春季西湖旅行攻略"></label>
+            <label>口播风格 <input id="fTone" value="专业、自然、有感染力" placeholder="如：轻松幽默 / 专业干货 / 温暖治愈"></label>
+            <label>目标时长（秒） <input id="fDuration" type="number" min="10" max="180" value="30"></label>
+          </div>
+          <label class="block">补充要点（可选）
+            <input id="fExtra" placeholder="例如：重点强调续航和外观设计，结尾引导点赞关注">
+          </label>
+          <div class="btn-row" style="margin-bottom:12px">
+            <button class="btn ghost" id="btnAiGenOnly">✨ 先生成文案预览</button>
+            <span class="muted" id="aiGenHint">已配置大模型时由 AI 撰写，未配置时使用本地模板</span>
+          </div>
+        </div>
+
+        <div class="form-grid" style="margin-top:12px">
+          <label>视频标题（可选，用于片头） <input id="fTitle" placeholder="留空则使用项目名或主题"></label>
+          <label>副标题 / 署名水印（可选） <input id="fSubtitle" placeholder="例如：@我的频道 或 简介副标题"></label>
+        </div>
+
+        <!-- 语音与声音克隆（主流程直达） -->
+        <div class="voice-panel">
+          <div class="voice-panel-row">
+            <label class="inline-select" style="flex:1; min-width:220px">配音音色
+              <select id="fVoice" style="flex:1"></select>
+            </label>
+            <button class="btn ghost" id="btnPreviewVoice">▶ 试听</button>
+            <button class="btn primary" id="btnOpenClone">🎙 克隆我的声音</button>
+          </div>
+          <div class="options-row" style="margin-top:12px">
+            <div class="seg-toggle" id="orientationToggle">
+              <button class="active" data-value="horizontal">横屏 16:9</button>
+              <button data-value="vertical">竖屏 9:16</button>
+            </div>
+            <label class="inline-select">语速
+              <select id="fVoiceRate" style="min-width:98px">
+                <option value="-20%">较慢</option>
+                <option value="-10%">稍慢</option>
+                <option value="+0%" selected>标准</option>
+                <option value="+10%">稍快</option>
+                <option value="+20%">较快</option>
+              </select>
+            </label>
+            <label class="inline-select">分镜编排
+              <select id="fMatchMode">
+                <option value="ai_director" selected>✨ AI 导演（识别画面智能编排）</option>
+                <option value="order">按素材顺序均匀分配</option>
+                <option value="semantic">按文案关键词匹配</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div class="wz-foot">
+          <button class="btn ghost" id="btnBack2">← 上一步</button>
+          <button class="btn primary" id="btnNext2">下一步：预览分镜 →</button>
+        </div>
+      </section>
+
+      <!-- ============ 步骤 3：分镜与文案确认 ============ -->
+      <section class="wizard-step hidden" id="wz-3">
+        <div class="wz-head">
+          <h2>分镜与文案确认 <span class="muted" id="scriptSourceHint"></span></h2>
+          <button class="btn ghost" id="btnReGenScript">↻ 重新拆句 / 生成</button>
+        </div>
+        <p class="muted">每条对应一个口播镜头：可直接修改文案、切换对应图片/视频；清空某条文字则该镜不出镜。</p>
+        <div class="script-lines" id="scriptLines"></div>
+        <div class="wz-foot">
+          <button class="btn ghost" id="btnBack3">← 上一步</button>
+          <button class="btn primary" id="btnNext3">确认无误，去生成 →</button>
+        </div>
+      </section>
+
+      <!-- ============ 步骤 4：生成视频 ============ -->
+      <section class="wizard-step hidden" id="wz-4">
+        <div class="wz-head">
+          <h2>生成视频</h2>
+          <span class="muted">将用你选择的音色（含克隆音色）自动配音、配字幕并剪辑出片</span>
+        </div>
+        <div class="options-row">
+          <label class="inline-select">画质
+            <select id="fQuality">
+              <option value="standard" selected>标准</option>
+              <option value="high">高清</option>
+            </select>
+          </label>
+          <label class="inline-select">转场
+            <select id="fTransition">
+              <option value="fade" selected>淡入淡出</option>
+              <option value="random">随机转场</option>
+              <option value="slideleft">左滑</option>
+              <option value="circleopen">圆形展开</option>
+              <option value="zoomin">推进</option>
+              <option value="dissolve">溶解</option>
+            </select>
+          </label>
+          <label class="inline-select">BGM
+            <select id="fBgm">
+              <option value="auto">自动配乐</option>
+              <option value="none">不要音乐</option>
+              <option value="random">随机</option>
+            </select>
+          </label>
+          <label class="inline-check"><input type="checkbox" id="fIntroOutro" checked> 片头片尾</label>
+          <label class="inline-check"><input type="checkbox" id="fAvatar"> 数字人出镜</label>
+          <label class="inline-select">生成版本
+            <select id="fVariants">
+              <option value="1" selected>1 个版本</option>
+              <option value="2">2 个版本（混剪）</option>
+              <option value="3">3 个版本（混剪）</option>
+            </select>
+          </label>
+        </div>
+        <div class="cta-row" style="margin-top:16px">
+          <button class="btn primary big" id="btnGenerate">🎬 立即生成视频</button>
+          <span class="muted" id="ctaHint">克隆语音配音 · 自动字幕对齐 · 自动剪辑合成</span>
+        </div>
+        <div class="progress-box hidden" id="progressBox">
+          <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
+          <div class="progress-meta"><span id="progressStage">准备中</span><span id="progressPct">0%</span></div>
+          <div class="progress-detail" id="progressDetail"></div>
+          <div class="btn-row" style="margin-top:10px">
+            <button class="btn ghost hidden" id="btnCancelJob">✕ 取消生成</button>
+          </div>
+        </div>
+        <div class="wz-foot">
+          <button class="btn ghost" id="btnBack4">← 返回改文案</button>
+        </div>
+      </section>
+    </div>
+
+    <!-- 结果 -->
+    <div class="result-card hidden" id="resultCard">
+      <div class="result-head">
+        <div>
+          <h2>视频已生成</h2>
+          <div class="muted" id="resultMeta"></div>
+        </div>
+        <div class="head-actions">
+          <button class="btn ghost" id="btnRegenerate">↻ 重新生成</button>
+          <a class="btn primary" id="btnDownload" download>⬇ 下载视频</a>
+        </div>
+      </div>
+      <div class="video-wrap">
+        <video id="resultVideo" controls playsinline preload="metadata"></video>
+      </div>
+      <div class="variant-list hidden" id="variantList"></div>
+    </div>
+  </main>
+</div>
+
+<!-- 设置弹窗 -->
+<div class="modal hidden" id="settingsModal">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h3>设置与声音克隆</h3>
+      <button class="icon-btn" id="btnCloseSettings">✕</button>
+    </div>
+    <p class="muted">不填任何 Key 也能用（本地文案 + 免费配音 + 内置音乐）。配置大模型可 AI 写文案；配置克隆服务可用自己的声音配音。</p>
+
+    <h4 id="cloneSection">① 声音克隆（用自己的声音念口播）</h4>
+    <p class="muted">选克隆服务（Fish Audio、ElevenLabs 或小米 MiMo）并填它的 Key，再上传一段 10~30 秒清晰人声（mp3/wav/m4a），或直接点「开始录音」说一段。克隆后会自动选中并出现在「配音音色」最前面。</p>
+    <div class="form-grid">
+      <label>克隆服务 <select id="setCloneProvider"></select></label>
+      <label>该服务 API Key <input id="setCloneKey" type="password" placeholder="Fish Audio / ElevenLabs / 小米 MiMo 的 Key"></label>
+      <label>音色名称 <input id="setCloneName" placeholder="如：我的声音"></label>
+      <label>参考音频 <input id="setCloneFile" type="file" accept="audio/*"></label>
+      <label>录音原文（可选）<input id="setCloneText" placeholder="这段录音里说了什么"></label>
+    </div>
+    <div class="btn-row">
+      <button class="btn ghost" id="btnRecordVoice">● 开始录音</button>
+      <span class="muted" id="recordHint"></span>
+      <button class="btn primary" id="btnCloneVoice">上传并克隆音色</button>
+      <span class="muted" id="cloneResult"></span>
+    </div>
+    <div class="cloned-list" id="clonedList"></div>
+
+    <h4>② AI 文案大模型（可选）</h4>
+    <div class="form-grid">
+      <label>厂商 <select id="setLlmProvider"></select></label>
+      <label>模型名 <input id="setLlmModel" list="llmModelList" placeholder="选择或输入"><datalist id="llmModelList"></datalist></label>
+      <label>Base URL <input id="setLlmUrl" placeholder="自动按厂商填充"></label>
+      <label>API Key <input id="setLlmKey" type="password" placeholder="sk-..."></label>
+    </div>
+    <div class="btn-row">
+      <button class="btn ghost" id="btnTestLlm">测试连接</button>
+      <span class="muted" id="llmTestResult"></span>
+    </div>
+
+    <h4>③ 视觉理解模型（看图 / 看视频识别内容，决定如何生成）</h4>
+    <p class="muted">留空 Base URL / Key 时自动复用上面大模型的厂商与 Key；只填视觉模型名（如 qwen-vl-max / doubao-1-5-vision-pro-32k-250115 / gpt-4o-mini）即可。</p>
+    <div class="form-grid">
+      <label class="inline-check" style="align-self:center"><input type="checkbox" id="setVisionEnabled" checked> 上传与编排时自动识别画面</label>
+      <label>视觉模型名 <input id="setVisionModel" list="visionModelList" placeholder="留空按厂商默认视觉模型"><datalist id="visionModelList"></datalist></label>
+      <label>独立 Base URL（可选） <input id="setVisionUrl" placeholder="留空则复用大模型 Base URL"></label>
+      <label>独立 API Key（可选） <input id="setVisionKey" type="password" placeholder="留空则复用大模型 Key"></label>
+    </div>
+
+    <details class="adv-box">
+      <summary>高级设置：配音引擎 / 在线素材 / 音乐</summary>
+      <h4>③ 配音引擎</h4>
+      <div class="form-grid">
+        <label>引擎
+          <select id="setTtsEngine">
+            <option value="edge">Edge TTS（免费，推荐）</option>
+            <option value="system">macOS 系统语音（离线）</option>
+            <option value="azure">Azure Speech</option>
+            <option value="minimax">MiniMax</option>
+            <option value="elevenlabs">ElevenLabs</option>
+            <option value="siliconflow">硅基流动</option>
+            <option value="fish">Fish Audio</option>
+            <option value="mimo">小米 MiMo TTS</option>
+            <option value="openai">OpenAI 兼容 TTS</option>
+          </select>
+        </label>
+        <label>Azure Region <input id="setAzureRegion" placeholder="如 eastasia"></label>
+        <label>Azure Key <input id="setAzureKey" type="password"></label>
+        <label>MiniMax Key <input id="setMinimaxKey" type="password"></label>
+        <label>ElevenLabs Key <input id="setElevenKey" type="password"></label>
+        <label>硅基流动 Key <input id="setSiliconKey" type="password"></label>
+        <label>Fish Audio Key <input id="setFishKey" type="password"></label>
+        <label>小米 MiMo Key <input id="setMimoKey" type="password"></label>
+        <label>OpenAI TTS Base URL <input id="setTtsUrl" placeholder="https://api.openai.com/v1"></label>
+        <label>OpenAI TTS Key <input id="setTtsKey" type="password"></label>
+        <label>OpenAI TTS 模型 <input id="setTtsModel" placeholder="tts-1"></label>
+      </div>
+      <div class="btn-row">
+        <button class="btn ghost" id="btnTestTts">试听当前配音</button>
+        <span class="muted" id="ttsTestResult"></span>
+      </div>
+
+      <h4>④ 在线素材（可选）</h4>
+      <div class="form-grid">
+        <label>Pexels API Key <input id="setPexelsKey" type="password" placeholder="免费注册：pexels.com/api"></label>
+        <label>Pixabay API Key <input id="setPixabayKey" type="password" placeholder="免费注册：pixabay.com/api/docs"></label>
+      </div>
+
+      <h4>⑤ 背景音乐</h4>
+      <div class="options-row">
+        <label class="inline-check"><input type="checkbox" id="setBgmAuto"> 成片自动配内置 BGM</label>
+        <label class="inline-select">音量 <input id="setBgmVolume" type="number" step="0.02" min="0" max="0.6" style="width:80px" value="0.15"></label>
+        <span class="muted" id="bgmCountHint"></span>
+      </div>
+    </details>
+
+    <div class="engine-status" id="engineStatus"></div>
+    <div class="btn-row right">
+      <button class="btn ghost" id="btnCancelSettings">取消</button>
+      <button class="btn primary" id="btnSaveSettings">保存</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

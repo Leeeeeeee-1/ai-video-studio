@@ -1,0 +1,17 @@
+services:
+  video-studio:
+    build: .
+    container_name: ai-video-studio
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8765}:8765"
+    volumes:
+      - ./data:/app/data
+    environment:
+      - PORT=8765
+      # 可选：通过环境变量注入密钥（不会明文落盘到 settings.json）
+      # - LLM_BASE_URL=https://token-plan.maas.qianwenaiapi.com/compatible-mode
+      # - LLM_API_KEY=
+      # - LLM_MODEL=deepseek-v4.1-flash-1214
+      # - VISION_MODEL=deepseek-v4.1-flash-1214
+      # - TTS_ENGINE=mimo
