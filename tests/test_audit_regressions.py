@@ -413,3 +413,174 @@ class TestAuditRegressions:
         finally:
             store.delete_project(proj.id)
 
+    def test_same_second_rebuild_save_failure_preserves_original_video_and_cover(self, tmp_path: Path):
+        """P1-01：同一秒内重新生成且保存阶段异常时，因采用纳秒级文件名不重名，原 MP4 与封面仍返回 HTTP 200。"""
+        proj = store.create_project("test-same-sec-p1-01")
+        try:
+            img = tmp_path / "ns.jpg"
+            Image.new("RGB", (640, 360), (60, 100, 180)).save(img)
+            a = store.probe_and_import(proj.id, img, "ns.jpg")
+            proj.assets = [a]
+            store.save_project(proj)
+
+            body = {
+                "script_lines": [{"asset_id": a.id, "text": "第一版视频。", "duration": 1.2}],
+                "bgm": "none", "quality": "fast", "mode": "preview",
+            }
+            with patch.object(main, "_synthesize_segments", side_effect=_fake_synth_factory(proj.id)):
+                _, seg_defs, src, _, plan = main._auto_build_prepare(proj.id, body)
+                main._run_auto_build_job({"job_id": "j_ns1"}, proj.id, body, seg_defs, src, plan)
+
+            client = TestClient(main.app)
+            assert client.get(f"/api/projects/{proj.id}/download").status_code == 200
+            assert client.get(f"/api/projects/{proj.id}/cover").status_code == 200
+
+            # 同一秒内二次生成，并在保存项目时注入异常
+            body2 = {
+                "script_lines": [{"asset_id": a.id, "text": "第二版视频。", "duration": 1.2}],
+                "bgm": "none", "quality": "fast", "mode": "preview",
+            }
+            with patch.object(main, "_synthesize_segments", side_effect=_fake_synth_factory(proj.id)), \
+                 patch.object(main, "save_project", side_effect=OSError("simulated save failure")):
+                _, seg_defs2, src2, _, plan2 = main._auto_build_prepare(proj.id, body2)
+                with pytest.raises(OSError, match="simulated save failure"):
+                    main._run_auto_build_job({"job_id": "j_ns2"}, proj.id, body2, seg_defs2, src2, plan2)
+
+            # 原成片与原封面必须依然完好可下载（HTTP 200）
+            assert client.get(f"/api/projects/{proj.id}/download").status_code == 200
+            assert client.get(f"/api/projects/{proj.id}/cover").status_code == 200
+        finally:
+            store.delete_project(proj.id)
+
+    def test_direct_render_updates_output_srt_with_intro_offset(self, tmp_path: Path):
+        """P1-02：通过 /render 直接重新渲染（开启片头）后，output_srt 同步更新且首句时间随片头顺延。"""
+        proj = store.create_project("test-render-srt-offset")
+        try:
+            img = tmp_path / "ir.jpg"
+            Image.new("RGB", (640, 360), (40, 120, 90)).save(img)
+            a = store.probe_and_import(proj.id, img, "ir.jpg")
+            w = store.audio_dir(proj.id) / "ir.wav"
+            _make_wav(w, dur=0.6)
+            proj.assets = [a]
+            proj.theme = {"intro": False, "outro": False, "bgm": "none", "show_avatar": False}
+            proj.segments = [ScriptSegment(
+                id="seg00", text="开启片头后的字幕时间测试。", audio_path=f"audio/{w.name}",
+                audio_duration=0.6, audio_voice=proj.voice, audio_rate=proj.voice_rate,
+                subtitle_chunks=[{"text": "开启片头后的字幕时间测试。", "start": 0.0, "end": 0.6}],
+                asset_id=a.id,
+            )]
+            store.save_project(proj)
+
+            # 1) 无片头渲染
+            render.render_project(store.load_project(proj.id), quality="fast", mode="preview", save=True)
+            client = TestClient(main.app)
+            srt_no_intro = client.get(f"/api/projects/{proj.id}/subtitles.srt").text
+            assert "00:00:00," in srt_no_intro
+
+            # 2) 开启片头，通过 direct render 重新渲染
+            p2 = store.load_project(proj.id)
+            p2.theme = {**(p2.theme or {}), "intro": True}
+            store.save_project(p2)
+            render.render_project(store.load_project(proj.id), quality="fast", mode="preview", save=True)
+            srt_with_intro = client.get(f"/api/projects/{proj.id}/subtitles.srt").text
+            # 片头 ~1.8s，首句字幕起点应明显后移（不再是 00:00:00,xxx）
+            assert "00:00:00," not in srt_with_intro
+            assert "开启片头后的字幕时间测试" in srt_with_intro
+        finally:
+            store.delete_project(proj.id)
+
+    def test_direct_render_before_commit_blocks_late_cancel(self, tmp_path: Path):
+        """P1-03：直接渲染路径调用 _enter_commit(job)，进入提交期后迟到取消返回 409 且任务不被置为 cancelled。"""
+        proj = store.create_project("test-render-commit-guard")
+        try:
+            img = tmp_path / "cg.jpg"
+            Image.new("RGB", (640, 360), (90, 50, 120)).save(img)
+            a = store.probe_and_import(proj.id, img, "cg.jpg")
+            w = store.audio_dir(proj.id) / "cg.wav"
+            _make_wav(w, dur=0.5)
+            proj.assets = [a]
+            proj.theme = {"intro": False, "outro": False, "bgm": "none", "show_avatar": False}
+            proj.segments = [ScriptSegment(
+                id="seg00", text="测试提交保护。", audio_path=f"audio/{w.name}",
+                audio_duration=0.5, audio_voice=proj.voice, audio_rate=proj.voice_rate,
+                asset_id=a.id,
+            )]
+            store.save_project(proj)
+
+            client = TestClient(main.app)
+            r = client.post(f"/api/projects/{proj.id}/render", json={"quality": "fast", "mode": "preview", "auto_tts": False})
+            assert r.status_code == 200
+            jid = r.json()["job_id"]
+            import time
+            for _ in range(100):
+                st = client.get(f"/api/jobs/{jid}").json()
+                if st["status"] in ("done", "error", "cancelled"):
+                    break
+                time.sleep(0.05)
+            assert st["status"] == "done"
+            assert st.get("committing") is True
+            assert store.load_project(proj.id).version == 1
+            # 完成后再发取消请求必须被拒绝（HTTP 409），状态保持 done
+            assert client.post(f"/api/jobs/{jid}/cancel").status_code == 409
+            assert client.get(f"/api/jobs/{jid}").json()["status"] == "done"
+        finally:
+            store.delete_project(proj.id)
+
+    def test_reopen_project_switch_global_transition_from_fade_to_none(self, tmp_path: Path):
+        """P2-01：项目此前保存为 fade 转场，重开后改全局转场为 none，必须准确覆盖为 none。"""
+        proj = store.create_project("test-reopen-trans")
+        try:
+            img = tmp_path / "tr.jpg"
+            Image.new("RGB", (640, 360), (60, 60, 140)).save(img)
+            a = store.probe_and_import(proj.id, img, "tr.jpg")
+            proj.assets = [a]
+            store.save_project(proj)
+
+            body1 = {
+                "script_lines": [
+                    {"asset_id": a.id, "text": "第一镜。", "transition": "natural"},
+                    {"asset_id": a.id, "text": "第二镜。", "transition": "natural"},
+                ],
+                "transition": "fade", "bgm": "none", "quality": "fast", "mode": "preview",
+            }
+            with patch.object(main, "_synthesize_segments", side_effect=_fake_synth_factory(proj.id)):
+                _, sd1, src1, _, pl1 = main._auto_build_prepare(proj.id, body1)
+                main._run_auto_build_job({"job_id": "j_tr1"}, proj.id, body1, sd1, src1, pl1)
+            assert all(s.transition == "fade" for s in store.load_project(proj.id).segments)
+
+            # 模拟重开项目后，把带 fade 的旧分镜连同新全局转场 none 一起提交
+            body2 = {
+                "script_lines": [
+                    {"asset_id": a.id, "text": "第一镜。", "transition": "fade"},
+                    {"asset_id": a.id, "text": "第二镜。", "transition": "fade"},
+                ],
+                "transition": "none", "bgm": "none", "quality": "fast", "mode": "preview",
+            }
+            with patch.object(main, "_synthesize_segments", side_effect=_fake_synth_factory(proj.id)):
+                _, sd2, src2, _, pl2 = main._auto_build_prepare(proj.id, body2)
+                main._run_auto_build_job({"job_id": "j_tr2"}, proj.id, body2, sd2, src2, pl2)
+            assert all(s.transition == "none" for s in store.load_project(proj.id).segments)
+        finally:
+            store.delete_project(proj.id)
+
+    def test_draft_edit_preserves_historical_variants_and_timeline(self):
+        """P2-02：编辑草稿文案时，不得清除已提交成片的 variants 混剪记录与 timeline。"""
+        proj = store.create_project("test-draft-keep-variants")
+        try:
+            old_variants = [{"index": 0, "output": "/tmp/v0.mp4"}]
+            old_timeline = [{"id": "seg00", "start": 0.12, "duration": 2.0}]
+            proj.script = "旧文案。"
+            proj.output = "output/final_1.mp4"
+            proj.settings = {"variants": old_variants, "timeline": old_timeline}
+            store.save_project(proj)
+
+            client = TestClient(main.app)
+            r = client.patch(f"/api/projects/{proj.id}", json={"script": "新草稿文案。"})
+            assert r.status_code == 200
+            st = store.load_project(proj.id).settings
+            assert st.get("variants") == old_variants
+            assert st.get("timeline") == old_timeline
+        finally:
+            store.delete_project(proj.id)
+
+

@@ -553,7 +553,8 @@ def _auto_match_segments(segs: list[dict], assets: list) -> set[str]:
 def render_project(project: Project, progress: Progress | None = None,
                    quality: str = "standard", mode: str = "full",
                    force_tts: bool = False, variant: int | None = None,
-                   save: bool = True, prune: bool = True) -> dict:
+                   save: bool = True, prune: bool = True,
+                   before_commit=None) -> dict:
     """渲染项目成片。
 
     variant 不为 None 时进入“混剪变体”模式：随机转场/随机画面效果/随机 BGM
@@ -582,6 +583,7 @@ def render_project(project: Project, progress: Progress | None = None,
         return _render_project_in_work(
             project, progress, quality, mode, force_tts, variant, save,
             theme, avatar_cfg, W, H, FPS, rng, work, prune=prune,
+            before_commit=before_commit,
         )
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -592,6 +594,7 @@ def _render_project_in_work(
     force_tts: bool, variant: int | None, save: bool,
     theme: ThemeConfig, avatar_cfg: dict, W: int, H: int, FPS: int,
     rng: random.Random, work: Path, prune: bool = True,
+    before_commit=None,
 ) -> dict:
     pid = project.id
 
@@ -817,7 +820,7 @@ def _render_project_in_work(
     progress.update(0.80, "合成输出", "合成画面/转场/字幕/人声闪避混音")
     out_dir = project_dir(pid) / "output"
     out_dir.mkdir(exist_ok=True)
-    ts = int(time.time())
+    ts = time.time_ns()
     suffix = f"_v{variant}" if variant is not None else ""
     out_path = out_dir / f"final_{ts}{suffix}.mp4"
     cover_path = out_dir / f"cover_{ts}{suffix}.jpg"
@@ -846,6 +849,28 @@ def _render_project_in_work(
 
     cancel.check()
 
+    # 12) 写回项目（混剪变体不覆盖项目主成片；提交前调用 before_commit 防止与取消竞态，同步更新 output_srt）
+    if save and variant is None:
+        from .subtitles import build_srt_text
+        try:
+            if before_commit is not None:
+                before_commit()
+            seg_models = [ScriptSegment(**s) for s in segs]
+            srt_snapshot = build_srt_text(seg_models, seg_timeline)
+            with project_lock(pid):
+                fresh = load_project(pid)
+                fresh.segments = seg_models
+                fresh.output = str(out_path.relative_to(project_dir(pid)))
+                fresh.output_duration = round(total_dur, 2)
+                fresh.output_srt = srt_snapshot
+                fresh.version = (fresh.version or 0) + 1
+                fresh.settings = {**(fresh.settings or {}), "timeline": seg_timeline}
+                save_project(fresh)
+        except Exception:
+            out_path.unlink(missing_ok=True)
+            cover_path.unlink(missing_ok=True)
+            raise
+
     if prune:
         protect = {out_path, cover_path}
         if save and variant is None and project.output:
@@ -853,17 +878,6 @@ def _render_project_in_work(
             if cur and cur.exists():
                 protect.add(cur)
         _prune_outputs(out_dir, keep=6, protect=protect)
-
-    # 12) 写回项目（混剪变体不覆盖项目主成片；锁内重读最新项目，避免覆盖渲染期间的用户编辑）
-    if save and variant is None:
-        with project_lock(pid):
-            fresh = load_project(pid)
-            fresh.segments = [ScriptSegment(**s) for s in segs]
-            fresh.output = str(out_path.relative_to(project_dir(pid)))
-            fresh.output_duration = round(total_dur, 2)
-            fresh.version = (fresh.version or 0) + 1
-            fresh.settings = {**(fresh.settings or {}), "timeline": seg_timeline}
-            save_project(fresh)
 
     progress.update(1.0, "完成", f"输出: {out_path.name}")
     return {

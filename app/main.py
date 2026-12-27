@@ -602,12 +602,10 @@ def api_update_project(pid: str, req: UpdateProjectRequest):
             proj.segments = new_segs
             _cleanup_orphan_audio(pid, new_segs)
         elif "script" in data and data["script"] != old_script:
-            # 保护历史成片字幕：旧项目首次编辑草稿时，先把已有成片的 SRT 冻结到 output_srt 快照
+            # 保护历史成片字幕与混剪记录：仅冻结旧字幕快照并清空草稿分镜，不抹掉已提交的 timeline / variants（P2-02）
             if proj.output and not proj.output_srt and proj.segments:
                 proj.output_srt = _build_srt_text(proj.segments, (proj.settings or {}).get("timeline"))
-            # 文案变了：清空既有分镜，等下一次生成/渲染重新拆句
             proj.segments = []
-            proj.settings = {k: v for k, v in (proj.settings or {}).items() if k not in ("timeline", "variants")}
             _cleanup_orphan_audio(pid, [])
         save_project(proj)
         return _proj_out(proj)
@@ -1401,7 +1399,8 @@ def _start_job(pid: str, target, *args, meta: dict | None = None) -> dict:
             cancel.check()
             _update_job(job, status="running", detail="")
             target(job, *args)
-            cancel.check()
+            if not job.get("committing"):
+                cancel.check()
             _update_job(job, progress=1.0, stage="完成", status="done")
         except (JobCancelled, cancel.Cancelled):
             _update_job(job, status="cancelled", stage="已取消", error=None)
@@ -1425,8 +1424,11 @@ def _start_job(pid: str, target, *args, meta: dict | None = None) -> dict:
 def _run_render_job(job: dict, pid: str, req: RenderRequest):
     proj = load_project(pid)
     job["stage"] = "开始"
-    res = render.render_project(proj, render.Progress(_progress_cb(job)), quality=req.quality,
-                                mode=req.mode, force_tts=req.force_tts)
+    res = render.render_project(
+        proj, render.Progress(_progress_cb(job)), quality=req.quality,
+        mode=req.mode, force_tts=req.force_tts,
+        before_commit=lambda: _enter_commit(job),
+    )
     job["result"] = res
 
 
@@ -1887,6 +1889,10 @@ def _run_auto_build_job(job: dict, pid: str, body: dict, seg_defs: list[dict],
                                 proj0.segments, on_progress=on_progress)
     explicit_global_trans = plan.get("explicit_global_trans") or (body.get("transition") or "").strip()
     fallback_trans = plan.get("transition") or explicit_global_trans or "natural"
+    prev_global_trans = ((proj0.theme or {}).get("transition") or "").strip()
+    raw_seg_trs = [(sd.get("transition") or "").strip() for sd in seg_defs]
+    non_empty_trs = {t for t in raw_seg_trs if t}
+    all_uniform_tr = len(non_empty_trs) <= 1
     for i, (seg, sd) in enumerate(zip(segs, seg_defs)):
         seg.asset_id = sd["asset_id"]
         seg.asset_start = float(sd.get("asset_start") or 0.0)
@@ -1894,9 +1900,10 @@ def _run_auto_build_job(job: dict, pid: str, body: dict, seg_defs: list[dict],
         seg.duration = td
         seg.target_duration = td
         seg.title = sd.get("title", "")
-        # P2-02：用户显式指定全局转场时，覆写默认占位值("natural"/"")；仅保留单镜特殊转场
+        # P2-01 / P2-02：用户显式指定全局转场时，覆写空值、natural、旧全局转场或全部一致的统一转场；
+        # 仅当用户对个别镜头做了差异化设置时保留单镜覆盖
         seg_tr = (sd.get("transition") or "").strip()
-        if explicit_global_trans and seg_tr in ("", "natural"):
+        if explicit_global_trans and (all_uniform_tr or seg_tr in ("", "natural", prev_global_trans)):
             seg.transition = explicit_global_trans
         else:
             seg.transition = seg_tr or fallback_trans
@@ -2126,46 +2133,9 @@ def api_cover(pid: str):
     return FileResponse(cand, media_type="image/jpeg", filename=f"{proj.name or 'video'}_cover.jpg")
 
 
-def _fmt_srt_time(sec: float) -> str:
-    ms = max(0, int(round(float(sec) * 1000)))
-    h, rem = divmod(ms, 3600_000)
-    m, rem = divmod(rem, 60_000)
-    s, ms = divmod(rem, 1000)
-    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
-
-
 def _build_srt_text(segments: list[ScriptSegment], timeline: list[dict] | None = None) -> str:
-    """根据分镜与时间轴生成标准 UTF-8 SRT 字幕文本。"""
-    if not segments:
-        return ""
-    tl_by_id = {x.get("id"): x for x in (timeline or []) if isinstance(x, dict)}
-    entries: list[tuple[float, float, str]] = []
-    cursor = 0.0
-    for seg in segments:
-        text = (seg.text or "").strip()
-        if not text:
-            continue
-        st = tl_by_id.get(seg.id)
-        base_t = float(st["start"]) if st and "start" in st else cursor
-        dur = float(seg.audio_duration or (st.get("duration") if st else 0) or script_gen.estimate_duration(text))
-        chunks = seg.subtitle_chunks or []
-        if chunks:
-            for ch in chunks:
-                ctext = str(ch.get("text") or "").strip()
-                if not ctext:
-                    continue
-                c0 = base_t + float(ch.get("start") or 0.0)
-                c1 = max(c0 + 0.15, base_t + float(ch.get("end") or dur))
-                entries.append((c0, c1, ctext))
-        else:
-            entries.append((base_t, max(base_t + 0.3, base_t + dur), text))
-        cursor = max(cursor, base_t + dur + 0.25)
-    if not entries:
-        return ""
-    lines: list[str] = []
-    for idx, (t0, t1, txt) in enumerate(entries, 1):
-        lines.append(f"{idx}\n{_fmt_srt_time(t0)} --> {_fmt_srt_time(t1)}\n{txt}\n")
-    return "\n".join(lines)
+    from .subtitles import build_srt_text
+    return build_srt_text(segments, timeline)
 
 
 @app.get("/api/projects/{pid}/subtitles.srt")

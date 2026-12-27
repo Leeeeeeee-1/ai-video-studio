@@ -205,17 +205,20 @@
       if ([...transSel.options].some((o) => o.value === tv)) transSel.value = tv;
     }
 
+    const savedGlobalTrans = (p.theme || {}).transition || "natural";
     const byId = Object.fromEntries((p.assets || []).map((a) => [a.id, a]));
     state.scriptLines = (p.segments || [])
       .filter((s) => s.asset_id && s.text && byId[s.asset_id])
       .map((s) => {
         const a = byId[s.asset_id];
+        const segTr = s.transition || "";
         return {
           asset_id: s.asset_id, asset_start: Number(s.asset_start || 0),
           duration: Number(s.target_duration || 0),
           target_duration: Number(s.target_duration || 0),
           text: s.text, title: s.title || "",
-          effect: s.effect || "kenburns", transition: s.transition || "natural",
+          effect: s.effect || "kenburns",
+          transition: (!segTr || segTr === savedGlobalTrans) ? "" : segTr,
           reason: s.match_reason || "",
           asset_name: a.name || "", kind: a.kind || "image",
           thumb_url: a.thumb_url || null,
