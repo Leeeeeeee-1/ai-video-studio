@@ -86,7 +86,7 @@ class AvatarRenderer:
         return img
 
     def _draw_person(self, img: Image.Image, t: float, envelope: float, speaking: bool,
-                     nod: float):
+                     nod: float, lip_spread: float = 0.0):
         s = self.style
         d = ImageDraw.Draw(img, "RGBA")
         W = H = self.base
@@ -212,17 +212,18 @@ class AvatarRenderer:
         d.line([cx, head_cy + 8, cx - 4, head_cy + 28], fill=(*s["skin_dark"], 255), width=5)
         d.ellipse([cx - 8, head_cy + 26, cx + 4, head_cy + 33], fill=(*s["skin_dark"], 255))
 
-        # ---- 嘴（口型由 envelope 驱动） ----
+        # ---- 嘴（口型由 envelope + lip_spread 驱动） ----
         mouth_y = head_cy + 58
         amp = max(0.0, min(1.0, envelope))
+        spread = max(-1.0, min(1.0, float(lip_spread)))
         lip = (168, 82, 80, 255)
         if not speaking or amp < 0.05:
             # 微笑闭嘴
             d.arc([cx - 26, mouth_y - 18, cx + 26, mouth_y + 12], start=25, end=155,
                   fill=lip, width=6)
         else:
-            open_h = int(8 + amp * 32)
-            open_w = int(18 + amp * 14)
+            open_h = max(6, int((8 + amp * 32) * (1.0 - 0.15 * spread)))
+            open_w = max(12, int((18 + amp * 14) * (1.0 + 0.24 * spread)))
             # 口腔
             d.ellipse([cx - open_w, mouth_y - open_h // 2, cx + open_w, mouth_y + open_h // 2],
                       fill=(92, 34, 40, 255))
@@ -252,17 +253,18 @@ class AvatarRenderer:
                           fill=(*s["accent"], alpha), width=5)
 
     def render_frame(self, t: float, envelope: float, speaking: bool = True,
-                     nod: float = 0.0, card_bg: bool = True, rounded: int = 32) -> Image.Image:
+                     nod: float = 0.0, card_bg: bool = True, rounded: int = 32,
+                     lip_spread: float = 0.0) -> Image.Image:
         """渲染一帧。card_bg=True 带圆角卡片背景；False 透明背景。"""
         W = H = self.base
         if card_bg:
             img = self._make_bg(min(1.0, envelope * 0.8))
-            self._draw_person(img, t, envelope, speaking, nod)
+            self._draw_person(img, t, envelope, speaking, nod, lip_spread=lip_spread)
         else:
             img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
             # 透明背景下用离屏图层绘制人物，半透明细节保留
             person = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-            self._draw_person(person, t, envelope, speaking, nod)
+            self._draw_person(person, t, envelope, speaking, nod, lip_spread=lip_spread)
             img.alpha_composite(person)
         out = img.resize((self.out_size, self.out_size), Image.LANCZOS)
         if card_bg and rounded > 0:
@@ -286,7 +288,7 @@ class AvatarStream:
     def __init__(self, style: str = "professional", size: int = 480, card_bg: bool = True,
                  fps: int = 30, envelope: list[float] | None = None,
                  step: float = 0.04, speaking_ranges: list[tuple[float, float]] | None = None,
-                 avatar_id: str | None = None):
+                 avatar_id: str | None = None, lip_spread: list[float] | None = None):
         self.av = None
         if avatar_id:
             try:
@@ -300,19 +302,22 @@ class AvatarStream:
         self.card_bg = card_bg
         self.fps = fps
         self.envelope = envelope or []
+        self.lip_spread = lip_spread or []
         self.step = step
         self.speaking_ranges = speaking_ranges
 
     def frame_at(self, t: float) -> Image.Image:
         idx = int(t / self.step)
         env = self.envelope[idx] if 0 <= idx < len(self.envelope) else 0.0
+        spread = self.lip_spread[idx] if 0 <= idx < len(self.lip_spread) else 0.0
         speaking = True
         if self.speaking_ranges is not None:
             speaking = any(a - 0.1 <= t <= b + 0.15 for a, b in self.speaking_ranges)
         if not speaking:
             env = 0.0
+            spread = 0.0
         nod = (0.35 * math.sin(t * 5.1) + 0.15 * math.sin(t * 9.3)) * env
-        return self.av.render_frame(t, env, speaking, nod, self.card_bg)
+        return self.av.render_frame(t, env, speaking, nod, self.card_bg, lip_spread=spread)
 
     def iter_raw_frames(self, duration: float, fps: int | None = None):
         from . import cancel

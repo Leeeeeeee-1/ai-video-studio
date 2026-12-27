@@ -266,3 +266,60 @@ def cleanup_asset_files(pid: str, asset: Asset) -> None:
                 p.unlink()
             except Exception:
                 pass
+
+
+def cleanup_orphan_temp_files(max_age_sec: float = 0.0) -> dict:
+    """服务启动自愈清理：移除异常中断遗留的 render/work* 临时渲染目录与残留上传文件，永不触碰 output/ 与正式素材。"""
+    from .config import DATA_DIR
+
+    now = time.time()
+    removed_dirs = 0
+    removed_files = 0
+
+    if PROJECTS_DIR.exists():
+        for pdir in PROJECTS_DIR.iterdir():
+            if not pdir.is_dir():
+                continue
+            rdir = pdir / "render"
+            if rdir.exists():
+                for w in rdir.glob("work*"):
+                    try:
+                        if max_age_sec > 0 and (now - w.stat().st_mtime) < max_age_sec:
+                            continue
+                        if w.is_dir():
+                            shutil.rmtree(w, ignore_errors=True)
+                            removed_dirs += 1
+                        else:
+                            w.unlink(missing_ok=True)
+                            removed_files += 1
+                    except OSError:
+                        pass
+            odir = pdir / "output"
+            if odir.exists():
+                for part in odir.glob(".*.part.mp4"):
+                    try:
+                        if max_age_sec <= 0 or (now - part.stat().st_mtime) >= max_age_sec:
+                            part.unlink(missing_ok=True)
+                            removed_files += 1
+                    except OSError:
+                        pass
+            for tmp_p in pdir.glob("project.*.tmp"):
+                try:
+                    if max_age_sec <= 0 or (now - tmp_p.stat().st_mtime) >= max_age_sec:
+                        tmp_p.unlink(missing_ok=True)
+                        removed_files += 1
+                except OSError:
+                    pass
+
+    av_dir = DATA_DIR / "avatars"
+    if av_dir.exists():
+        for up in av_dir.glob("_upload_*"):
+            try:
+                if max_age_sec <= 0 or (now - up.stat().st_mtime) >= max_age_sec:
+                    up.unlink(missing_ok=True)
+                    removed_files += 1
+            except OSError:
+                pass
+
+    return {"removed_dirs": removed_dirs, "removed_files": removed_files}
+

@@ -196,6 +196,7 @@
     if ($("#fAvatarFullscreen")) $("#fAvatarFullscreen").checked = (p.avatar || {}).fullscreen === true;
     state.avatarId = (p.avatar || {}).avatar_id || "";
     state.refBlueprint = (p.settings || {}).reference || null;
+    setSelectIfValid($("#refTimingMode"), (p.settings || {}).timing_mode || "strict_rhythm", "strict_rhythm");
     renderAvatars3d();
     renderRefBlueprint();
     $("#fIntroOutro").checked = (p.theme || {}).intro === true;
@@ -1720,13 +1721,18 @@
     const orig = btn.textContent;
     btn.disabled = true; btn.textContent = autoRender ? "⚡ 正在复刻并出片…" : "✨ 正在复刻分镜…";
     try {
+      const timingMode = $("#refTimingMode")?.value || "strict_rhythm";
       const r = await api("POST", `/api/projects/${pid}/replicate/apply`, {
         topic: $("#fTopic")?.value.trim() || "",
         script: $("#fScript")?.value.trim() || "",
+        timing_mode: timingMode,
       });
       if (r.script) $("#fScript").value = r.script;
       state.scriptSource = r.script_source || "local_replica";
       state.scriptLines = r.lines || [];
+      if (state.project) {
+        state.project.settings = { ...(state.project.settings || {}), timing_mode: r.timing_mode || timingMode };
+      }
       const rec = r.recommended || {};
       if (rec.scene) applyScenePreset(rec.scene, { setDuration: false, persist: false });
       if (rec.theme_id) selectTheme(rec.theme_id, false);
@@ -1734,7 +1740,7 @@
       if (rec.voice_rate) setSelectIfValid($("#fVoiceRate"), rec.voice_rate, "+0%");
       renderScriptLines();
       goStep(2);
-      toast(`已按参考视频复刻 ${state.scriptLines.length} 个镜头！`, "ok", 2800);
+      toast(`已按参考视频复刻 ${state.scriptLines.length} 个镜头（${timingMode === "strict_rhythm" ? "严格卡点" : "口播优先"}）！`, "ok", 2800);
       if (autoRender) generate();
     } catch (e) {
       toast("一键复刻失败：" + e.message, "err", 5000);

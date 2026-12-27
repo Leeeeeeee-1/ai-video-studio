@@ -538,3 +538,63 @@ def audio_envelope(wav_path: Path, step: float = 0.04) -> list[float]:
     if mx > 0:
         out_arr = np.minimum(1.0, (out_arr / mx) ** 0.65)
     return out_arr.tolist()
+
+
+def audio_viseme_features(wav_path: Path, step: float = 0.04) -> tuple[list[float], list[float]]:
+    """提取双通道口型声学特征 (jaw_open, lip_spread)：
+    - jaw_open (0..1)：低中频元音能量驱动下颌垂直张合
+    - lip_spread (-1..+1)：高频频谱比重驱动嘴角横向舒展(>0，如 i/e/s) 与聚拢(<0，如 o/u)
+    """
+    import numpy as np
+    from .ffmpeg_utils import run_bytes
+
+    sr = 22050
+    rc, stdout, _ = run_bytes([
+        FF, "-hide_banner", "-loglevel", "error", "-i", str(wav_path),
+        "-ac", "1", "-ar", str(sr), "-f", "s16le", "-",
+    ], timeout=300)
+    if rc != 0 or not stdout:
+        return [], []
+    usable = len(stdout) // 2 * 2
+    if usable == 0:
+        return [], []
+    samples = np.frombuffer(stdout[:usable], dtype=np.int16).astype(np.float32) / 32768.0
+    n = max(64, int(sr * step))
+    pad_len = (-len(samples)) % n
+    if pad_len:
+        samples = np.pad(samples, (0, pad_len))
+    num_frames = len(samples) // n
+    if num_frames <= 0:
+        return [], []
+
+    blocks = samples.reshape(num_frames, n)
+    rms = np.sqrt(np.mean(blocks * blocks, axis=1))
+    win = np.hanning(n).astype(np.float32)[None, :]
+    spec = np.abs(np.fft.rfft(blocks * win, axis=1)) / max(1.0, float(n) * 0.25)
+    freqs = np.fft.rfftfreq(n, d=1.0 / sr)
+
+    low_mask = (freqs >= 120.0) & (freqs <= 950.0)
+    high_mask = (freqs >= 1200.0) & (freqs <= 4500.0)
+    e_low = np.sqrt(np.mean(spec[:, low_mask] ** 2, axis=1)) if np.any(low_mask) else rms
+    e_high = np.sqrt(np.mean(spec[:, high_mask] ** 2, axis=1)) if np.any(high_mask) else np.zeros_like(rms)
+
+    # 归一化各通道能量，使低频开口元音张口更大、高频齿音/扁唇音保持适度微张
+    mx_rms = float(np.max(rms)) if len(rms) else 0.0
+    rms_norm = (rms / mx_rms) if mx_rms > 1e-6 else np.zeros_like(rms)
+    mx_low = float(np.max(e_low)) if len(e_low) else 0.0
+    low_norm = (e_low / mx_low) if mx_low > 1e-6 else rms_norm
+
+    jaw_raw = 0.62 * low_norm + 0.38 * rms_norm
+    mx_jaw = float(np.max(jaw_raw)) if len(jaw_raw) else 0.0
+    if mx_jaw > 1e-6:
+        jaw = np.minimum(1.0, (jaw_raw / mx_jaw) ** 0.65)
+    else:
+        jaw = np.zeros_like(jaw_raw)
+
+    # 嘴角横向开合：高频占比高 -> 横向展唇(+1，如 i/e/s)；低频圆唇元音占比高 -> 拢唇(-1，如 o/u)
+    bright_ratio = e_high / (e_low + e_high + 1e-6)
+    spread = np.clip((bright_ratio - 0.32) * 3.2, -1.0, 1.0)
+    # 仅对真实静音帧归零，保留高频齿音与扁唇元音的展唇特征
+    spread = np.where(rms_norm > 0.05, spread, 0.0)
+    return jaw.astype(np.float32).tolist(), spread.astype(np.float32).tolist()
+

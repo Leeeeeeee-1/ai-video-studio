@@ -62,6 +62,12 @@
             <div class="rep-summary" id="refSummary"></div>
             <div class="rep-shots" id="refShotsStrip"></div>
             <div class="btn-row" style="margin-top:8px">
+              <label class="inline-select" title="严格节奏复刻会锁定原片每镜时长并自适应调节文案/语速；口播完整优先允许长口播顺延镜头">复刻模式
+                <select id="refTimingMode">
+                  <option value="strict_rhythm" selected>🎯 严格节奏复刻（卡原片切点）</option>
+                  <option value="voice_complete">🗣 口播完整优先（长句顺延）</option>
+                </select>
+              </label>
               <button type="button" class="btn primary" id="btnApplyReplicate">✨ 一键复刻到我的素材（进入微调）</button>
               <button type="button" class="btn ghost" id="btnApplyReplicateDirect">⚡ 一键复刻并直接出片</button>
             </div>

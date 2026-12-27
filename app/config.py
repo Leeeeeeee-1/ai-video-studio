@@ -69,8 +69,11 @@ DEFAULT_SETTINGS: dict = {
         "volume": 0.15,
         "track": "",              # 指定曲目文件名（留空=随机）
     },
-    # 数字人外观
+    # 数字人外观与驱动引擎（local_3d 开箱即用；可选接入 did / heygen / custom_api 云端高拟真口型）
     "avatar": {
+        "provider": "local_3d",   # local_3d | did | custom_api
+        "api_key": "",
+        "base_url": "",
         "style": "professional",  # professional | casual | tech
         "size": 0.32,             # 占画面高度比例（小窗模式）
         "position": "right-bottom",

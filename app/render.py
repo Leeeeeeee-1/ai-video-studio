@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import math
 import os
 import random
@@ -388,15 +389,28 @@ def _make_avatar_track(work: Path, dst: Path, theme: ThemeConfig, avatar_cfg: di
                        placements: list[tuple[float, Path]], total_dur: float, FPS: int,
                        full: bool, progress: Progress,
                        window: tuple[float, float] | None = None) -> None:
-    """整段数字人素材：ProRes 4444 带 alpha，口型由配音振幅驱动；窗口外输出透明帧。"""
+    """整段数字人素材：优先尝试可选云端高精口型引擎，失败或未配置时由本地多频段音素 3D/2D 引擎渲染 ProRes 4444。"""
     style = avatar_cfg.get("style", "professional")
     avatar_id = avatar_cfg.get("avatar_id") or None
     out_sz = int(theme.height * 0.62) if full else 360
     out_sz = max(220, min(1080, out_sz // 2 * 2))
-    env = tts.audio_envelope(work / "voice_full.wav", 0.04) if (work / "voice_full.wav").exists() else []
+    voice_full = work / "voice_full.wav"
+
+    # 可选云端高精数字人驱动（SadTalker / MuseTalk / LivePortrait 自定义网关），异常自动无感回退本地 3D 引擎
+    if avatar_id and str(avatar_cfg.get("provider") or "local_3d").strip().lower() not in ("", "local_3d", "local"):
+        from .avatar_3d import try_render_cloud_avatar_track
+        if try_render_cloud_avatar_track(avatar_id, voice_full, dst, out_sz, FPS, total_dur, avatar_cfg, work):
+            progress.update(0.74, "数字人口播", "已完成云端高精数字人渲染")
+            return
+
+    if voice_full.exists():
+        env, spread = tts.audio_viseme_features(voice_full, 0.04)
+    else:
+        env, spread = [], []
     speaking_ranges = [(st, st + _wav_duration(p)) for st, p in placements]
     stream = AvatarStream(style, out_sz, card_bg=True, fps=FPS, envelope=env,
-                          step=0.04, speaking_ranges=speaking_ranges, avatar_id=avatar_id)
+                          step=0.04, speaking_ranges=speaking_ranges, avatar_id=avatar_id,
+                          lip_spread=spread)
     n = int(math.ceil(total_dur * FPS))
     # 预生成透明帧
     from PIL import Image as _Image
@@ -520,14 +534,75 @@ def validate_target_duration(val) -> float:
     return round(d, 3)
 
 
-def _apply_segment_durations(segs: list[dict]) -> None:
-    """有文案的镜头时长 = max(留白 + 配音时长 + 留白, 显式目标时长)；无文案镜头沿用原时长（默认 3s）。"""
+def _build_atempo_filter(speed: float) -> str:
+    """构建不改变音高的 FFmpeg atempo 滤镜链（单级范围 0.5~2.0）。"""
+    sp = max(0.5, min(3.2, float(speed)))
+    stages: list[str] = []
+    while sp > 2.0 + 1e-6:
+        stages.append("atempo=2.0")
+        sp /= 2.0
+    stages.append(f"atempo={sp:.4f}")
+    return ",".join(stages)
+
+
+def _fit_segment_audio_strict(pid: str, seg: dict, usable_sec: float) -> None:
+    """严格节奏模式下：当单句配音超出镜头可用时长时，自动无变调微加速并对齐到 usable_sec。"""
+    rel_ap = seg.get("audio_path")
+    if not pid or not rel_ap:
+        return
+    src = abs_path(pid, rel_ap)
+    if not src or not src.exists():
+        return
+    old_dur = float(seg.get("audio_duration") or _wav_duration(src) or 0.0)
+    if old_dur <= usable_sec + 0.03 or usable_sec <= 0.15:
+        return
+
+    raw_ratio = old_dur / usable_sec
+    # 最多加速到 2.15x 保持自然听感；若原句极端超长则加速后再做尾部 50ms 淡出裁切
+    atempo_ratio = min(2.15, raw_ratio)
+    fade_st = max(0.0, usable_sec - 0.05)
+    af = f"{_build_atempo_filter(atempo_ratio)},atrim=0:{usable_sec:.3f},afade=t=out:st={fade_st:.3f}:d=0.05"
+    sig = hashlib.sha1(f"{src.name}:{usable_sec:.3f}:{old_dur:.3f}".encode()).hexdigest()[:12]
+    adir = audio_dir(pid)
+    dst = adir / f"fit_{sig}.wav"
+    if not dst.exists() or dst.stat().st_size == 0:
+        rc = run([
+            FF, "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(src), "-af", af, "-ac", "1", "-ar", "24000", str(dst),
+        ], timeout=60)
+        if rc.returncode != 0 or not dst.exists() or dst.stat().st_size == 0:
+            return
+    new_dur = round(min(usable_sec, _wav_duration(dst) or usable_sec), 3)
+    scale = (new_dur / old_dur) if old_dur > 0 else 1.0
+    seg["audio_path"] = str(dst.relative_to(project_dir(pid)))
+    seg["audio_duration"] = new_dur
+    if seg.get("subtitle_chunks"):
+        new_chunks = []
+        for ch in seg["subtitle_chunks"]:
+            c0 = round(float(ch.get("start") or 0.0) * scale, 3)
+            c1 = round(min(new_dur, max(c0 + 0.10, float(ch.get("end") or old_dur) * scale)), 3)
+            if c0 < new_dur:
+                new_chunks.append({**ch, "start": c0, "end": c1})
+        seg["subtitle_chunks"] = new_chunks
+
+
+def _apply_segment_durations(segs: list[dict], pid: str = "", timing_mode: str = "voice_complete") -> None:
+    """计算每个分镜最终渲染时长：
+    - voice_complete（默认）：max(留白 + 配音时长 + 留白, 显式目标时长)，保护口播完整
+    - strict_rhythm（严格复刻）：当存在显式目标时长时严格锁定为 explicit_dur，并自动加速拟合超长配音
+    """
+    strict = (str(timing_mode or "").strip().lower() == "strict_rhythm")
     for s in segs:
         raw_target = s.get("target_duration")
         explicit_dur = validate_target_duration(raw_target if raw_target not in (None, "", 0, 0.0) else s.get("duration"))
         if str(s.get("text") or "").strip():
-            voice_dur = PAD_HEAD + float(s.get("audio_duration") or 2.0) + PAD_TAIL
-            s["duration"] = round(max(voice_dur, explicit_dur), 3) if explicit_dur > 0 else round(voice_dur, 3)
+            if strict and explicit_dur > 0:
+                usable_sec = max(0.20, explicit_dur - PAD_HEAD - PAD_TAIL)
+                _fit_segment_audio_strict(pid, s, usable_sec)
+                s["duration"] = round(explicit_dur, 3)
+            else:
+                voice_dur = PAD_HEAD + float(s.get("audio_duration") or 2.0) + PAD_TAIL
+                s["duration"] = round(max(voice_dur, explicit_dur), 3) if explicit_dur > 0 else round(voice_dur, 3)
         else:
             s["duration"] = round(explicit_dur if explicit_dur > 0 else 3.0, 3)
 
@@ -603,7 +678,10 @@ def _render_project_in_work(
     voice = project.voice or "zh-CN-XiaoxiaoNeural"
     rate = project.voice_rate or "+0%"
     segs = prepare_segments(project, voice, rate, progress, force_tts=force_tts)
-    _apply_segment_durations(segs)
+    _apply_segment_durations(
+        segs, pid=pid,
+        timing_mode=str((project.settings or {}).get("timing_mode") or "voice_complete"),
+    )
 
     # 2) 分镜匹配（保留有效的用户手动选择，缺失的自动匹配）
     progress.update(0.22, "分镜匹配", "按文案语义匹配素材")
@@ -630,12 +708,18 @@ def _render_project_in_work(
     total_seg = len(segs)
     asset_map = {a.id: a for a in project.assets}
     seg_tasks: list[tuple[int, dict, object, Path, Path | None, float]] = []
+    variant_archetypes = (
+        (("zoom_in", "zoom_in", "kenburns"), ("fade", "wipeleft", "smoothleft")),
+        (("zoom_out", "kenburns", "zoom_out"), ("dissolve", "slideright", "smoothright")),
+        (("kenburns", "zoom_in", "zoom_out"), ("slideleft", "circleopen", "fadeblack")),
+    )
     for i, s in enumerate(segs):
         dur = float(s["duration"])
         if variant is not None:
-            # 混剪变体：随机转场 + 随机画面效果（用 variant 作种子，可复现）
-            s["transition"] = rng.choice(RANDOM_TRANSITIONS)
-            s["effect"] = rng.choice(["zoom_in", "zoom_out", "kenburns", "kenburns"])
+            # 混剪变体：按变体分配差异化运镜流派与转场组合（快推流 / 电影缓拉流 / 动感混排流）
+            eff_pool, tr_pool = variant_archetypes[int(variant) % len(variant_archetypes)]
+            s["effect"] = eff_pool[(i + rng.randint(0, 1)) % len(eff_pool)]
+            s["transition"] = tr_pool[i % len(tr_pool)] if i > 0 else "none"
         asset = asset_map.get(s.get("asset_id"))
         apath = abs_path(pid, asset.path) if asset else None
         clip_path = work / f"seg_{i:02d}.mp4"
@@ -705,9 +789,10 @@ def _render_project_in_work(
                       "transition": rng.choice(RANDOM_TRANSITIONS) if variant is not None else theme.transition,
                       "audio_path": None, "ambient_path": None, "is_card": True})
 
-    # 混剪变体：每版随机配一首内置 BGM（除非显式关闭 BGM）
+    # 混剪变体：按变体序号轮换内置 BGM 保证各版本配乐不撞曲（除非显式关闭 BGM）
     if variant is not None and theme.bgm != "none":
-        picked = bgm_lib.resolve_track(None, rng=rng)
+        scene_hint = (project.settings or {}).get("scene") or ""
+        picked = bgm_lib.resolve_track(None, rng=rng, scene=scene_hint, variant=variant)
         if picked:
             theme.bgm = picked.name
             theme.bgm_volume = float(theme.bgm_volume or 0.15)
@@ -825,9 +910,10 @@ def _render_project_in_work(
     out_path = out_dir / f"final_{ts}{suffix}.mp4"
     cover_path = out_dir / f"cover_{ts}{suffix}.jpg"
     scene = (project.settings or {}).get("scene") or ""
+    avg_shot = (sum(float(s.get("duration") or 2.5) for s in segs) / len(segs)) if (segs and not scene) else 0.0
     _final_compose(clips, xfade_events, avatar_mov, avatar_full, theme, voice_wav,
                    ass_path, work, out_path, total_dur, W, H, FPS, quality, pid,
-                   rng=rng, ambient_wav=ambient_wav, scene=scene)
+                   rng=rng, ambient_wav=ambient_wav, scene=scene, avg_shot_sec=avg_shot)
     # 11) 生成并校验封面（必须先于项目提交；失败时清理本次候选成片并抛错，保留旧成片）
     try:
         ss = min(total_dur * 0.35, max(0.2, total_dur - 0.3))
@@ -955,10 +1041,55 @@ def prune_variant_outputs(pid: str, variants: list[dict], project_output: str | 
     _prune_outputs(out_dir, keep=max(6, succeeded_count), protect=protect)
 
 
+def _build_variant_candidate(base_candidate: Project, variant_idx: int, total_variants: int) -> Project:
+    """为第 variant_idx 版混剪构造差异化素材排布：
+    - V0 保留最佳语义匹配主排布；
+    - V1+ 在多素材项目上轮换 B-roll 顺序/备选素材，在长视频素材上错开高光时间窗，确保各版本画面显著不同。
+    """
+    var_proj = base_candidate.model_copy(deep=True)
+    if variant_idx <= 0:
+        return var_proj
+
+    visual_assets = [a for a in var_proj.assets if a.kind in ("image", "video")]
+    if not visual_assets:
+        return var_proj
+    visual_ids = [a.id for a in visual_assets]
+    asset_map = {a.id: a for a in visual_assets}
+
+    for si, seg_m in enumerate(var_proj.segments):
+        seg_dur = float(seg_m.duration or 2.0)
+        if len(visual_ids) >= 2:
+            cur_id = seg_m.asset_id
+            base_pos = visual_ids.index(cur_id) if cur_id in visual_ids else si
+            new_id = visual_ids[(base_pos + variant_idx) % len(visual_ids)]
+            seg_m.asset_id = new_id
+            rot_asset = asset_map.get(new_id)
+            if rot_asset and rot_asset.kind == "video" and float(rot_asset.duration or 0.0) > seg_dur + 0.8:
+                max_st = max(0.1, float(rot_asset.duration) - seg_dur - 0.1)
+                hls = [
+                    h for h in ((rot_asset.analysis or {}).get("highlights") or [])
+                    if float(h.get("start") or 0.0) <= max_st
+                ]
+                if len(hls) >= 2:
+                    seg_m.asset_start = round(float(hls[(si + variant_idx) % len(hls)]["start"]), 2)
+                else:
+                    step = max(0.8, max_st / max(2, total_variants))
+                    seg_m.asset_start = round(((variant_idx * step) + si * 0.4) % max_st, 2)
+            else:
+                seg_m.asset_start = 0.0
+        else:
+            only_a = visual_assets[0]
+            if only_a.kind == "video" and float(only_a.duration or 0.0) > seg_dur + 0.8:
+                max_st = max(0.1, float(only_a.duration) - seg_dur - 0.1)
+                step = max(0.8, max_st / max(2, total_variants))
+                seg_m.asset_start = round((float(seg_m.asset_start or 0.0) + variant_idx * step) % max_st, 2)
+    return var_proj
+
+
 def render_variants(project: Project, count: int = 3, quality: str = "fast",
                     mode: str = "preview", progress: Progress | None = None,
                     prune: bool = True) -> dict:
-    """批量混剪：同一套文案/配音，随机转场+随机特效+随机 BGM 生成 count 个版本。
+    """批量混剪：同一套文案/配音，按变体轮换素材切入点+运镜流派+转场+不撞曲 BGM 生成 count 个高差异化版本。
 
     不提前覆写项目磁盘上的主成片分镜；当 prune=False 时由调用方在项目保存成功后统一清理。
     """
@@ -967,7 +1098,10 @@ def render_variants(project: Project, count: int = 3, quality: str = "fast",
     voice = project.voice or "zh-CN-XiaoxiaoNeural"
     rate = project.voice_rate or "+0%"
     segs = prepare_segments(project, voice, rate, progress, force_tts=False)
-    _apply_segment_durations(segs)
+    _apply_segment_durations(
+        segs, pid=project.id,
+        timing_mode=str((project.settings or {}).get("timing_mode") or "voice_complete"),
+    )
     _auto_match_segments(segs, project.assets)
 
     # 仅在内存候选副本上挂载分镜，避免混剪失败或保存失败污染主成片分镜
@@ -983,8 +1117,9 @@ def render_variants(project: Project, count: int = 3, quality: str = "fast",
             def cb(info: dict, base=v):
                 p.update(0.15 + 0.8 * (base + info.get("progress", 0)) / max(1, count),
                          info.get("stage", ""), f"第 {base + 1}/{count} 版 · {info.get('detail', '')}")
+            var_proj = _build_variant_candidate(candidate, v, count)
             # 批次渲染期间暂不清理输出目录，防止后生成的版本误删本批次前几个版本（P1-03）
-            r = render_project(candidate, Progress(cb), quality=quality, mode=mode,
+            r = render_project(var_proj, Progress(cb), quality=quality, mode=mode,
                                variant=v, save=False, prune=False)
             out_p = Path(r["output"]).resolve()
             try:
@@ -1017,14 +1152,103 @@ def render_variants(project: Project, count: int = 3, quality: str = "fast",
     }
 
 
+CHUNK_MAX_INPUTS = 10
+CHUNK_TRIGGER_THRESHOLD = 14
+
+
+def _premerge_clip_chunks(
+    clips: list[dict],
+    xfade_events: list[tuple[int, float, float]],
+    work: Path,
+    W: int,
+    H: int,
+    FPS: int,
+    rng: random.Random,
+) -> tuple[list[dict], list[tuple[int, float, float]]]:
+    """长视频分段合成保护：当镜头数超过 CHUNK_TRIGGER_THRESHOLD 时，按每组 10 镜预合并为高画质中间块，
+    严格保持全局时间轴切点与跨块 xfade 偏移零误差，防止超长滤镜图内存暴涨。
+    """
+    cur_clips = list(clips)
+    cur_xfades = list(xfade_events)
+    pass_no = 0
+    while len(cur_clips) > CHUNK_TRIGGER_THRESHOLD:
+        xmap = {i: (off, td) for i, off, td in cur_xfades}
+        next_clips: list[dict] = []
+        next_xfades: list[tuple[int, float, float]] = []
+        for chunk_idx, s_idx in enumerate(range(0, len(cur_clips), CHUNK_MAX_INPUTS)):
+            cancel.check()
+            sub = cur_clips[s_idx : s_idx + CHUNK_MAX_INPUTS]
+            if chunk_idx > 0 and s_idx in xmap:
+                b_off, b_td = xmap[s_idx]
+                next_xfades.append((chunk_idx, b_off, b_td))
+            if len(sub) == 1:
+                next_clips.append(dict(sub[0]))
+                continue
+
+            t0 = float(sub[0].get("start") or 0.0)
+            chunk_dur = round((float(sub[-1].get("start") or 0.0) + float(sub[-1]["duration"])) - t0, 3)
+            c_inputs: list[str] = []
+            c_fc: list[str] = []
+            for lk, c in enumerate(sub):
+                c_inputs += ["-i", str(c["path"])]
+                c_fc.append(
+                    f"[{lk}:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},"
+                    f"setsar=1,fps={FPS},format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[cv{lk}]"
+                )
+            cur_lbl = "cv0"
+            for lk in range(1, len(sub)):
+                g_idx = s_idx + lk
+                if g_idx in xmap:
+                    off, td = xmap[g_idx]
+                    local_off = max(0.0, round(off - t0, 3))
+                    trans = sub[lk].get("transition") or "dissolve"
+                    if trans in ("random", "auto") or trans not in XFADE_TRANSITIONS:
+                        trans = rng.choice(RANDOM_TRANSITIONS) if trans in ("random", "auto") else "dissolve"
+                    out_lbl = f"cx{lk}"
+                    c_fc.append(
+                        f"[{cur_lbl}][cv{lk}]xfade=transition={trans}:duration={td:.3f}:offset={local_off:.3f},"
+                        f"settb=AVTB[{out_lbl}]"
+                    )
+                    cur_lbl = out_lbl
+                else:
+                    out_lbl = f"cj{lk}"
+                    c_fc.append(f"[{cur_lbl}][cv{lk}]concat=n=2:v=1:a=0,settb=AVTB[{out_lbl}]")
+                    cur_lbl = out_lbl
+
+            chunk_path = work / f"chunk_p{pass_no}_{chunk_idx:02d}.mp4"
+            cmd = [FF, "-hide_banner", "-loglevel", "error", "-y"] + c_inputs + [
+                "-filter_complex", ";".join(c_fc),
+                "-map", f"[{cur_lbl}]",
+                "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "17", "-pix_fmt", "yuv420p",
+                "-t", f"{chunk_dur:.3f}", str(chunk_path),
+            ]
+            r = run(cmd, cwd=work, timeout=1800)
+            if r.returncode != 0 or not chunk_path.exists() or chunk_path.stat().st_size == 0:
+                raise RuntimeError(f"长视频分段预合并失败(chunk {chunk_idx}): {(r.stderr or '')[-500:]}")
+            next_clips.append({
+                "path": chunk_path,
+                "duration": chunk_dur,
+                "start": t0,
+                "transition": sub[0].get("transition") or "dissolve",
+                "is_card": False,
+            })
+        cur_clips = next_clips
+        cur_xfades = next_xfades
+        pass_no += 1
+    return cur_clips, cur_xfades
+
+
 def _final_compose(clips: list[dict], xfade_events: list[tuple[int, float, float]],
                    avatar_mov: Path | None, avatar_full: bool, theme: ThemeConfig,
                    voice_wav: Path, ass_path: Path, work: Path, out_path: Path,
                    total_dur: float, W: int, H: int, FPS: int, quality: str,
                    pid: str, rng: random.Random | None = None,
-                   ambient_wav: Path | None = None, scene: str = "") -> None:
-    """最终合成：xfade 转场 + 数字人叠加 + 进度条 + ASS 字幕 + 实拍环境音 + 人声闪避混音。"""
+                   ambient_wav: Path | None = None, scene: str = "",
+                   avg_shot_sec: float = 0.0) -> None:
+    """最终合成：超长分镜自动分块预合并 + xfade 转场 + 数字人叠加 + 进度条 + ASS 字幕 + 实拍环境音 + 人声闪避混音。"""
     rng = rng or random.Random()
+    if len(clips) > CHUNK_TRIGGER_THRESHOLD:
+        clips, xfade_events = _premerge_clip_chunks(clips, xfade_events, work, W, H, FPS, rng)
     settings = load_settings()
     inputs: list[str] = []
     idx = 0
@@ -1044,14 +1268,14 @@ def _final_compose(clips: list[dict], xfade_events: list[tuple[int, float, float
     # 主题里可写项目内路径（bgm/xxx.mp3）、内置曲目名（output001.mp3 / auto / random）或 "none"（显式关闭）
     if theme.bgm and not bgm_disabled:
         if theme.bgm in ("random", "auto") or theme.bgm.startswith("output"):
-            bgm_path = bgm_lib.resolve_track(theme.bgm, rng=rng, scene=scene)
+            bgm_path = bgm_lib.resolve_track(theme.bgm, rng=rng, scene=scene, avg_shot_sec=avg_shot_sec)
         else:
             bgm_path = abs_path(pid, theme.bgm)
-    # 设置里开启“自动配乐”且未显式关闭 BGM 时，按场景自动从内置曲库选一首
+    # 设置里开启“自动配乐”且未显式关闭 BGM 时，按场景与镜头节奏自动从内置曲库选一首
     if not bgm_disabled and not (bgm_path and bgm_path.exists()):
         st = settings.get("bgm", {})
         if st.get("auto"):
-            bgm_path = bgm_lib.resolve_track(st.get("track") or "auto", rng=rng, scene=scene)
+            bgm_path = bgm_lib.resolve_track(st.get("track") or "auto", rng=rng, scene=scene, avg_shot_sec=avg_shot_sec)
             if bgm_path:
                 theme.bgm_volume = float(st.get("volume", theme.bgm_volume) or theme.bgm_volume)
     if bgm_path and bgm_path.exists():

@@ -25,8 +25,24 @@ from .ffmpeg_utils import probe_media
 from .store import (abs_path, asset_dir, audio_dir, create_project, delete_project, list_projects, load_project, new_id, project_dir, save_project)
 from .themes import get_theme, list_themes
 
+from contextlib import asynccontextmanager
+from .routers import avatars_router, media_router, replicate_router, settings_router
+
 logger = logging.getLogger("video_studio")
-app = FastAPI(title="视频制作工作台", version="1.0.0")
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    try:
+        cleaned = store.cleanup_orphan_temp_files()
+        if cleaned.get("removed_dirs") or cleaned.get("removed_files"):
+            logger.info("启动自愈清理完成: %s", cleaned)
+    except Exception as e:
+        logger.warning("启动自愈清理跳过: %s", e)
+    yield
+
+
+app = FastAPI(title="视频制作工作台", version="1.1.0", lifespan=_lifespan)
 
 
 @app.middleware("http")
@@ -148,388 +164,15 @@ def _proj_out(proj: Project) -> dict:
     return d
 
 
-# ----------------------------- 设置 -----------------------------
+# ----------------------------- 模块化路由挂载 -----------------------------
 
-_SECRET_FIELDS = {
-    "llm": ["api_key"],
-    "vision": ["api_key"],
-    "tts": ["openai_api_key", "azure_key", "minimax_key", "elevenlabs_key", "siliconflow_key", "fish_key", "mimo_key"],
-    "stock": ["pexels_key", "pixabay_key"],
-}
+_SECRET_FIELDS = settings_router.SECRET_FIELDS
+_mask_settings = settings_router.mask_settings
 
-
-def _mask_settings(s: dict) -> dict:
-    out = json.loads(json.dumps(s))
-    for sect, keys in _SECRET_FIELDS.items():
-        for k in keys:
-            if out.get(sect, {}).get(k):
-                out[sect][k] = "***"
-    return out
-
-
-@app.get("/api/settings")
-def api_get_settings():
-    s = load_settings()
-    out = _mask_settings(s)
-    llm_ready = providers.is_llm_ready()
-    out["has_llm"] = llm_ready
-    out["llm_providers"] = providers.list_providers()
-    out["engine_status"] = {
-        "llm_configured": llm_ready,
-        "vision_configured": providers.is_vision_ready(),
-        "tts_engine": s["tts"].get("engine", "edge"),
-        "font": bool(render.FONT_PATH),
-        "ffmpeg": bool(render.FF),
-        "voices": len(tts.VOICES),
-        "stock_configured": bool(s["stock"].get("pexels_key") or s["stock"].get("pixabay_key")),
-        "bgm_count": len(bgm.list_tracks()),
-    }
-    return out
-
-
-@app.post("/api/settings")
-def api_save_settings(patch: dict):
-    # 保留脱敏占位不被覆盖
-    for sect, keys in _SECRET_FIELDS.items():
-        for k in keys:
-            if (patch.get(sect) or {}).get(k) == "***":
-                patch[sect].pop(k, None)
-    new = save_settings(patch)
-    return _mask_settings(new)
-
-
-@app.post("/api/settings/test-llm")
-def api_test_llm(body: dict = None):
-    """测试大模型连通性（可传临时覆盖，不保存）。"""
-    body = body or {}
-    override = {k: body.get(k) for k in ("provider", "base_url", "api_key", "model") if body.get(k)}
-    if override.get("api_key") == "***":
-        override.pop("api_key", None)
-    return providers.test_connection(override or None)
-
-
-@app.post("/api/settings/test-tts")
-def api_test_tts(body: dict = None):
-    """试听当前 TTS 引擎（含多厂商，支持传入临时配置覆盖）。"""
-    body = body or {}
-    text = (body.get("text") or "您好，这是配音测试。").strip()[:80]
-    voice = body.get("voice") or "zh-CN-XiaoxiaoNeural"
-    rate = body.get("rate") or "+0%"
-    engine = body.get("engine")
-    cfg_override = body.get("tts") if isinstance(body.get("tts"), dict) else None
-    d = audio_dir("_tts_test")
-    try:
-        r = tts.synthesize_segment(text, voice, rate, d, new_id("t"), engine=engine, cfg_override=cfg_override)
-        # 只保留最近 10 个试听文件
-        try:
-            files = sorted(d.glob("*"), key=lambda f: f.stat().st_mtime, reverse=True)
-            for f in files[10:]:
-                f.unlink(missing_ok=True)
-        except Exception:
-            pass
-        return {"ok": True, "duration": r["duration"], "audio_url": f"/api/tts-test/{Path(r['audio_path']).name}"}
-    except Exception as e:
-        return {"ok": False, "error": str(e)[:300]}
-
-
-@app.get("/api/tts-test/{name}")
-def api_tts_test_file(name: str):
-    p = audio_dir("_tts_test") / Path(name).name
-    if not p.exists():
-        raise HTTPException(404)
-    return FileResponse(p)
-
-
-# ----------------------------- 内置 BGM / 在线素材 -----------------------------
-
-@app.get("/api/bgm")
-def api_bgm_list():
-    return {"tracks": bgm.list_tracks()}
-
-
-@app.get("/api/bgm/resolve")
-def api_bgm_resolve(track: str = "auto", scene: str = ""):
-    p = bgm.resolve_track(track, scene=scene)
-    if not p:
-        raise HTTPException(404, "暂无内置 BGM")
-    return {"name": p.name, "url": f"/api/bgm/{p.name}"}
-
-
-@app.get("/api/bgm/{name}")
-def api_bgm_file(name: str):
-    p = bgm.BGM_DIR / Path(name).name
-    if not p.exists():
-        raise HTTPException(404)
-    return FileResponse(p, media_type="audio/mpeg")
-
-
-@app.get("/api/stock/search")
-def api_stock_search(q: str, orientation: str = "landscape"):
-    try:
-        items = stock.search_stock(q, orientation=orientation, per_page=9)
-        return {"items": items, "count": len(items)}
-    except Exception as e:
-        raise HTTPException(400, str(e))
-
-
-@app.post("/api/projects/{pid}/stock/add")
-def api_stock_add(pid: str, body: dict = None):
-    """把在线素材加入项目（按搜索结果 URL 下载并分析）。"""
-    from .store import probe_and_import
-    _get(pid)
-    body = body or {}
-    items = body.get("items") or ([body["item"]] if body.get("item") else [])
-    if not items:
-        raise HTTPException(400, "缺少素材信息")
-    # 下载放在锁外，避免长时间占用项目锁；落库在锁内
-    downloaded = []
-    try:
-        for it in items:
-            tmp = None
-            try:
-                tmp = stock.download_to_project(pid, it)
-                asset = probe_and_import(pid, tmp, f"在线_{it.get('query', '素材')}_{it.get('id', '')}.mp4")
-                asset.tags = list(dict.fromkeys((asset.tags or []) + ["在线素材"]))
-                if asset.kind == "video":
-                    try:
-                        asset.analysis = analyzer.analyze_video(abs_path(pid, asset.path))
-                    except Exception:
-                        pass
-                downloaded.append(asset)
-            except Exception as e:
-                raise HTTPException(400, f"下载失败: {e}")
-            finally:
-                if tmp is not None:
-                    try:
-                        tmp.unlink(missing_ok=True)
-                    except Exception:
-                        pass
-        with store.project_lock(pid):
-            proj = _get(pid)
-            proj.assets.extend(downloaded)
-            save_project(proj)
-    except Exception:
-        for a in downloaded:
-            store.cleanup_asset_files(pid, a)
-        raise
-    return {"assets": [a.model_dump() for a in downloaded]}
-
-
-# ----------------------------- 主题/声音 -----------------------------
-
-@app.get("/api/themes")
-def api_themes():
-    return {"themes": list_themes()}
-
-
-@app.get("/api/presets")
-def api_presets():
-    return {"presets": presets.list_presets()}
-
-
-@app.get("/api/templates")
-def api_templates(scene: str = ""):
-    return {"templates": presets.list_templates(scene)}
-
-
-# ----------------------------- 真人 3D 数字人 -----------------------------
-
-@app.get("/api/avatars")
-def api_list_avatars():
-    return {"avatars": avatar_3d.list_avatars()}
-
-
-@app.post("/api/avatars/create")
-async def api_create_avatar(file: UploadFile = File(...), name: str = Form("我的 3D 数字人")):
-    ext = Path(file.filename or "photo.jpg").suffix.lower() or ".jpg"
-    if ext not in (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".heic", ".heif"):
-        raise HTTPException(400, "请上传常见图片格式（jpg / png / webp）")
-    raw = await file.read(15 * 1024 * 1024 + 1)
-    if len(raw) > 15 * 1024 * 1024:
-        raise HTTPException(413, "人像图片不能超过 15 MB")
-    tmp = avatar_3d.AVATARS_DIR / f"_upload_{new_id('av')}{ext}"
-    avatar_3d.AVATARS_DIR.mkdir(parents=True, exist_ok=True)
-    tmp.write_bytes(raw)
-    try:
-        item = avatar_3d.create_3d_avatar_from_photo(tmp, name=name)
-        return {"avatar": item}
-    except Exception as e:
-        raise HTTPException(400, f"3D 数字人创建失败：{e}")
-    finally:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-
-@app.get("/api/avatars/{aid}/thumb")
-def api_avatar_thumb(aid: str):
-    if "/" in aid or "\\" in aid or ".." in aid:
-        raise HTTPException(400, "非法数字人 ID")
-    p = avatar_3d.AVATARS_DIR / aid / "thumb.jpg"
-    if not p.exists():
-        p = avatar_3d.AVATARS_DIR / aid / "source.png"
-    if not p.exists():
-        raise HTTPException(404, "数字人缩略图不存在")
-    return FileResponse(str(p))
-
-
-@app.get("/api/avatars/{aid}/preview")
-def api_avatar_preview(aid: str):
-    if "/" in aid or "\\" in aid or ".." in aid:
-        raise HTTPException(400, "非法数字人 ID")
-    p = avatar_3d.AVATARS_DIR / aid / "preview.webp"
-    if not p.exists():
-        p = avatar_3d.AVATARS_DIR / aid / "preview.png"
-    if not p.exists():
-        p = avatar_3d.AVATARS_DIR / aid / "source.png"
-    if not p.exists():
-        raise HTTPException(404, "数字人预览不存在")
-    return FileResponse(str(p))
-
-
-@app.delete("/api/avatars/{aid}")
-def api_delete_avatar(aid: str):
-    if "/" in aid or "\\" in aid or ".." in aid:
-        raise HTTPException(400, "非法数字人 ID")
-    if not avatar_3d.delete_avatar(aid):
-        raise HTTPException(404, "数字人不存在")
-    return {"ok": True}
-
-
-# ----------------------------- 一键复刻参考视频 -----------------------------
-
-@app.post("/api/projects/{pid}/replicate/analyze")
-async def api_replicate_analyze(pid: str, file: UploadFile = File(...)):
-    _get(pid)
-    ext = Path(file.filename or "ref.mp4").suffix.lower() or ".mp4"
-    if ext not in (".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi"):
-        raise HTTPException(400, "请上传常见视频格式（mp4 / mov / webm / mkv）")
-    ref_dir = replicator.reference_dir(pid)
-    dst = ref_dir / f"reference{ext}"
-    max_bytes = 300 * 1024 * 1024
-    written = 0
-    with open(dst, "wb") as out:
-        while True:
-            chunk = await file.read(1024 * 1024)
-            if not chunk:
-                break
-            written += len(chunk)
-            if written > max_bytes:
-                out.close()
-                dst.unlink(missing_ok=True)
-                raise HTTPException(413, "参考视频不能超过 300 MB")
-            out.write(chunk)
-    try:
-        blueprint = replicator.analyze_reference_video(pid, dst, filename=file.filename or dst.name)
-    except Exception as e:
-        raise HTTPException(400, f"参考视频分析失败：{e}")
-    with store.project_lock(pid):
-        proj = _get(pid)
-        proj.settings = {**(proj.settings or {}), "reference": blueprint}
-        save_project(proj)
-    return {"blueprint": blueprint}
-
-
-@app.get("/api/projects/{pid}/reference/thumbs/{name}")
-def api_reference_thumb(pid: str, name: str):
-    if "/" in name or "\\" in name or ".." in name:
-        raise HTTPException(400, "非法文件名")
-    p = replicator.reference_dir(pid) / "thumbs" / name
-    if not p.exists():
-        raise HTTPException(404, "缩略图不存在")
-    return FileResponse(str(p))
-
-
-@app.post("/api/projects/{pid}/replicate/apply")
-def api_replicate_apply(pid: str, body: dict = None):
-    body = body or {}
-    proj = _get(pid)
-    blueprint = (proj.settings or {}).get("reference")
-    if not blueprint:
-        raise HTTPException(400, "请先上传并分析一条参考视频")
-    visual = [a for a in proj.assets if a.kind in ("video", "image")]
-    if not visual:
-        raise HTTPException(400, "请先在第 1 步上传你自己的图片或视频素材，用于替换参考视频画面")
-    topic = (body.get("topic") or proj.topic or "").strip()
-    custom_script = (body.get("script") or "").strip()
-    try:
-        res = replicator.build_replicated_storyboard(pid, blueprint, visual, topic=topic, custom_script=custom_script)
-    except Exception as e:
-        raise HTTPException(400, str(e))
-    rec = res.get("recommended") or {}
-    with store.project_lock(pid):
-        fresh = _get(pid)
-        if topic:
-            fresh.topic = topic
-        fresh.script = res["script"]
-        fresh.ai_script_source = res["script_source"]
-        if rec.get("theme_id"):
-            fresh.theme_id = rec["theme_id"]
-        if rec.get("voice_rate"):
-            fresh.voice_rate = rec["voice_rate"]
-        fresh.settings = {**(fresh.settings or {}), "scene": rec.get("scene") or ""}
-        save_project(fresh)
-    return res
-
-
-@app.get("/api/voices")
-def api_voices():
-    return {"voices": tts.VOICES + voice_clone.as_voice_options(),
-            "clone_providers": voice_clone.PROVIDERS}
-
-
-@app.get("/api/voices/cloned")
-def api_cloned_voices():
-    return {"voices": voice_clone.as_voice_options(), "providers": voice_clone.PROVIDERS}
-
-
-def _clone_voice_sync(raw: Path, provider: str, name: str, text: str) -> dict:
-    from .ffmpeg_utils import probe_media, run as ff_run
-    from .config import ffmpeg_exe
-    wav = raw.with_suffix(".wav")
-    try:
-        # 统一转成 16k 单声道 wav：兼容浏览器录音 webm / m4a 等，且是克隆 API 都接受的格式
-        r = ff_run([ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y", "-i", str(raw),
-                    "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav)], timeout=120)
-        if r.returncode != 0 or not wav.exists() or wav.stat().st_size < 1000:
-            raise HTTPException(400, "音频无法识别，请换一段 mp3 / wav / m4a 录音")
-        info = probe_media(wav)
-        if float(info.get("duration") or 0) < 3:
-            raise HTTPException(400, "录音太短，请至少录制 3 秒以上（建议 10~30 秒）")
-        rec = voice_clone.clone_voice(provider, name, wav, text)
-        return {"ok": True, "voice": rec, "duration": info.get("duration")}
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(400, str(e))
-    finally:
-        for f in (raw, wav):
-            try:
-                f.unlink(missing_ok=True)
-            except Exception:
-                pass
-
-
-@app.post("/api/voices/clone")
-async def api_clone_voice(file: UploadFile = File(...), name: str = Form("我的音色"),
-                          provider: str = Form("fish"), text: str = Form("")):
-    """上传一段人声录音（或浏览器录音 webm），克隆成自定义音色（Fish Audio / ElevenLabs / MiMo）。"""
-    ext = Path(file.filename or "sample.mp3").suffix.lower() or ".mp3"
-    if ext not in (".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".webm"):
-        raise HTTPException(400, "请上传 mp3 / wav / m4a / webm 等音频文件")
-    d = DATA_DIR / "voice_samples"
-    d.mkdir(parents=True, exist_ok=True)
-    raw = d / f"{new_id('vc')}{ext}"
-    await _save_upload_stream(file, raw, max_bytes=50 * 1024 * 1024)
-    return await asyncio.to_thread(_clone_voice_sync, raw, provider, name, text)
-
-
-@app.delete("/api/voices/cloned/{vid:path}")
-def api_delete_cloned_voice(vid: str):
-    if not voice_clone.delete_voice(vid):
-        raise HTTPException(404, "克隆音色不存在")
-    return {"ok": True}
+app.include_router(settings_router.router)
+app.include_router(media_router.router)
+app.include_router(avatars_router.router)
+app.include_router(replicate_router.router)
 
 
 # ----------------------------- 项目 -----------------------------
@@ -1860,12 +1503,17 @@ def _auto_build_prepare(pid: str, body: dict) -> tuple[dict, list[dict], str, in
     if "avatar_id" in body:
         av_next["avatar_id"] = (body.get("avatar_id") or "").strip()
 
+    timing_mode = (body.get("timing_mode") or (proj.settings or {}).get("timing_mode") or "").strip().lower()
+    if timing_mode and timing_mode not in replicator.VALID_TIMING_MODES:
+        raise HTTPException(400, f"不支持的节奏模式：{timing_mode!r}")
+
     plan = {
         "theme_id": theme_id,
         "theme_over": theme_over,
         "avatar": av_next,
         "info": info,
         "scene": preset.id if preset else scene,
+        "timing_mode": timing_mode,
         "explicit_global_trans": explicit_global_trans,
         "transition": transition,
     }
@@ -1921,6 +1569,8 @@ def _run_auto_build_job(job: dict, pid: str, body: dict, seg_defs: list[dict],
         cand_settings["property"] = plan["info"]
     if plan.get("scene"):
         cand_settings["scene"] = plan["scene"]
+    if plan.get("timing_mode"):
+        cand_settings["timing_mode"] = plan["timing_mode"]
     candidate.settings = cand_settings
     candidate.segments = segs
     candidate.script = "\n".join(s.text for s in segs)
@@ -1968,6 +1618,8 @@ def _run_auto_build_job(job: dict, pid: str, body: dict, seg_defs: list[dict],
                 new_settings["property"] = plan["info"]
             if plan.get("scene"):
                 new_settings["scene"] = plan["scene"]
+            if plan.get("timing_mode"):
+                new_settings["timing_mode"] = plan["timing_mode"]
             new_settings["timeline"] = res.get("timeline") or []
             proj.settings = new_settings
             proj.segments = segs
