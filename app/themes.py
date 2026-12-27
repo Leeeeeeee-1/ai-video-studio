@@ -110,7 +110,7 @@ def reset_visual_override(override: dict | None) -> dict:
 def get_theme(theme_id: str, override: dict | None = None) -> ThemeConfig:
     base = THEME_MAP.get(theme_id, THEMES[0]).model_copy(deep=True)
     for k, v in clean_override(override).items():
-        if k in base.model_fields and v is not None:
+        if k in ThemeConfig.model_fields and v is not None:
             setattr(base, k, v)
     return base
 

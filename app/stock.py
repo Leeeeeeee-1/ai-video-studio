@@ -1,77 +1,27 @@
 """在线素材库：Pexels / Pixabay 按关键词搜索视频与图片并下载（借鉴 MoneyPrinterTurbo 的素材源方案）。"""
 from __future__ import annotations
 
-import ipaddress
 import json
 import re
-import socket
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
 from .config import load_settings
+from .http_utils import download_public_file, open_with_retry, validate_public_url
 from .store import asset_dir, new_id
 
-class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """重定向前再次校验目标 URL，防止跳转到内网或非 HTTP(S) 协议。"""
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        _validate_public_url(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
-def _build_http_opener() -> urllib.request.OpenerDirector:
-    """仅注册 http/https 处理器（不注册 FileHandler/FTPHandler），杜绝 file:// 等协议。"""
-    opener = urllib.request.OpenerDirector()
-    for handler in (
-        urllib.request.UnknownHandler(),
-        urllib.request.HTTPHandler(),
-        urllib.request.HTTPSHandler(),
-        _SafeRedirectHandler(),
-        urllib.request.HTTPErrorProcessor(),
-        urllib.request.HTTPDefaultErrorHandler(),
-    ):
-        opener.add_handler(handler)
-    return opener
-
-
-_HTTP_OPENER = _build_http_opener()
-
-
-def _validate_public_url(url: str) -> str:
-    """校验下载 URL 仅允许公网 http/https，防止 file:// 和内网 SSRF。"""
-    parsed = urllib.parse.urlparse((url or "").strip())
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise ValueError("不支持的下载链接协议")
-    host = parsed.hostname
-    if host.lower() in ("localhost",):
-        raise ValueError("不允许访问本地地址")
-    try:
-        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
-    except OSError as e:
-        raise ValueError(f"无法解析主机名: {host}") from e
-    for _, _, _, _, sockaddr in infos:
-        ip = ipaddress.ip_address(sockaddr[0])
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
-            raise ValueError("不允许访问内网或保留地址")
-    return url
+_validate_public_url = validate_public_url
 
 
 def _get_json(url: str, headers: dict | None = None, timeout: int = 30) -> dict:
-    _validate_public_url(url)
     req = urllib.request.Request(url, headers={"User-Agent": "video-studio/1.0", **(headers or {})})
-    with _HTTP_OPENER.open(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    raw = open_with_retry(req, timeout=timeout, attempts=2, require_public=True)
+    return json.loads(raw.decode("utf-8"))
 
 
 def _download(url: str, dst: Path, timeout: int = 180) -> None:
-    _validate_public_url(url)
-    req = urllib.request.Request(url, headers={"User-Agent": "video-studio/1.0"})
-    with _HTTP_OPENER.open(req, timeout=timeout) as resp, open(dst, "wb") as f:
-        while True:
-            chunk = resp.read(1 << 16)
-            if not chunk:
-                break
-            f.write(chunk)
+    download_public_file(url, dst, timeout=timeout)
 
 
 def search_pexels_videos(query: str, orientation: str = "landscape", per_page: int = 12,
@@ -185,21 +135,30 @@ def broll_queries_for_property(info: dict) -> list[str]:
 
 
 def auto_add_broll(pid: str, proj_assets: list, info: dict, count: int = 3) -> list:
-    """为房源项目自动补充 b-roll 在线素材并加入项目（失败静默）。"""
+    """为房源项目自动补充 b-roll 在线素材并加入项目（支持取消并记录告警日志）。"""
+    import logging
+    from . import cancel
     from .store import probe_and_import
+
+    logger = logging.getLogger("video_studio.stock")
     s = load_settings()["stock"]
     if not (s.get("pexels_key") or s.get("pixabay_key")):
         return []
     added = []
     queries = broll_queries_for_property(info)
     for q in queries:
+        cancel.check()
         if len(added) >= count:
             break
         try:
             results = search_stock(q, orientation="landscape", per_page=6)
-        except Exception:
+        except cancel.Cancelled:
+            raise
+        except Exception as e:
+            logger.warning("搜索 b-roll 失败(%s): %s", q, e)
             continue
         for it in results[:1]:
+            cancel.check()
             tmp = None
             try:
                 tmp = download_to_project(pid, it)
@@ -207,7 +166,10 @@ def auto_add_broll(pid: str, proj_assets: list, info: dict, count: int = 3) -> l
                 asset.tags = list(dict.fromkeys((asset.tags or []) + ["在线素材", "空镜"]))
                 proj_assets.append(asset)
                 added.append(asset)
-            except Exception:
+            except cancel.Cancelled:
+                raise
+            except Exception as e:
+                logger.warning("下载/导入 b-roll 失败(%s): %s", q, e)
                 continue
             finally:
                 if tmp is not None:

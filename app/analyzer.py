@@ -1,7 +1,6 @@
 """智能粗剪分析：场景切点、静音段、画面质量评分、高光候选片段、自动标签。"""
 from __future__ import annotations
 
-import math
 import re
 import tempfile
 from pathlib import Path
@@ -87,24 +86,27 @@ def audio_energy_curve(path: Path, duration: float, step: float = 0.5) -> list[f
         return []
     if rc != 0 or not stdout:
         return []
-    import array
-    samples = array.array("h")
-    samples.frombytes(stdout[: len(stdout) // 2 * 2])
-    if not samples:
+    import numpy as np
+    usable = len(stdout) // 2 * 2
+    if usable == 0:
         return []
+    samples = np.frombuffer(stdout[:usable], dtype=np.int16).astype(np.float32)
     n = max(1, int(round(step * sr)))
-    out = []
-    for i in range(0, len(samples), n):
-        chunk = samples[i:i + n]
-        if not chunk:
-            break
-        rms = math.sqrt(sum(x * x for x in chunk) / len(chunk))
-        out.append(min(1.0, rms / 8000.0))
+    full_chunks = len(samples) // n
+    rms_list: list[float] = []
+    if full_chunks > 0:
+        blocks = samples[: full_chunks * n].reshape(full_chunks, n)
+        rms_arr = np.sqrt(np.mean(blocks * blocks, axis=1))
+        rms_list.extend(np.minimum(1.0, rms_arr / 8000.0).tolist())
+    rem = samples[full_chunks * n:]
+    if len(rem) > 0:
+        rms_rem = float(np.sqrt(np.mean(rem * rem)))
+        rms_list.append(min(1.0, rms_rem / 8000.0))
     # 归一化
-    mx = max(out) if out else 1.0
+    mx = max(rms_list) if rms_list else 1.0
     if mx > 0:
-        out = [round(v / mx, 3) for v in out]
-    return out
+        rms_list = [round(v / mx, 3) for v in rms_list]
+    return rms_list
 
 
 def build_highlight_clips(duration: float, scenes: list[float], silences: list[tuple[float, float]],

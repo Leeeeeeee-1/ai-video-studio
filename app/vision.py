@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import logging
 import re
 import tempfile
 from collections import defaultdict
@@ -22,9 +23,10 @@ from .ffmpeg_utils import run
 from .matcher import pick_segment_start
 from .script_gen import estimate_duration
 
+logger = logging.getLogger("video_studio.vision")
 FF = ffmpeg_exe()
 VALID_EFFECTS = {"none", "zoom_in", "zoom_out", "kenburns"}
-VALID_TRANSITIONS = {"fade", "fadeblack", "dissolve", "slideleft", "slideright", "circleopen", "zoomin", "none"}
+VALID_TRANSITIONS = {"natural", "fade", "fadeblack", "dissolve", "slideleft", "slideright", "circleopen", "zoomin", "none"}
 
 
 def _encode_image_b64(path: Path, max_side: int = 768) -> str:
@@ -117,7 +119,8 @@ def describe_asset(path: Path, kind: str, duration: float = 0.0,
         if not caption:
             return None
         return {"caption": caption, "tags": tags, "mood": mood, "suggested_effect": eff}
-    except Exception:
+    except Exception as e:
+        logger.warning("视觉识别失败(%s): %s", path.name, e)
         return None
 
 
@@ -130,6 +133,7 @@ def direct_storyboard(
     tone: str = "专业、自然、有感染力",
     duration: int = 30,
     extra: str = "",
+    scene: str = "",
     override: dict | None = None,
 ) -> dict | None:
     """AI 导演编排：根据已识别的素材画面内容 + 用户文字介绍/主题，生成声画精准匹配的分镜方案。
@@ -137,10 +141,13 @@ def direct_storyboard(
     返回 {"shots": [{asset_id, asset_start, text, title, effect, transition, reason}], "script", "script_source"}
     未配置 LLM 或调用失败时返回 None（由调用方优雅回退本地算法）。
     """
+    from .presets import get_preset
+
     visual = [a for a in assets if getattr(a, "kind", "") in ("image", "video")]
     if not visual or not providers.is_llm_ready(override):
         return None
 
+    preset = get_preset(scene)
     asset_catalog = []
     for idx, a in enumerate(visual):
         item = {
@@ -160,11 +167,18 @@ def direct_storyboard(
         asset_catalog.append(item)
 
     catalog_json = json.dumps(asset_catalog, ensure_ascii=False, indent=2)
+    scene_rules = (
+        f"\n{preset.director_rules}\n"
+        f"单镜口播建议不超过 {preset.max_chars} 字（目标单镜时长 {preset.shot_sec_range[0]}–{preset.shot_sec_range[1]} 秒），"
+        f"默认转场倾向 `{preset.transition}`。\n"
+        if preset else ""
+    )
     if mode == "text" and script.strip():
         task_prompt = (
             f"用户提供了一段文字介绍，请将其自然拆分成若干句口播分镜（保留用户的核心原意，不要编造事实），"
             f"并根据每个素材的画面描述（caption），把每一句精准匹配到最契合的素材 asset_id。\n"
             f"用户文字介绍：\n{script.strip()}\n"
+            + scene_rules
         )
         default_source = "user"
     else:
@@ -176,6 +190,7 @@ def direct_storyboard(
             f"风格：{tone}\n"
             f"目标总时长：约 {duration} 秒（总字数约 {target_chars} 字）\n"
             + (f"补充要求：{extra}\n" if extra else "")
+            + scene_rules
             + "请尽量让每个重要素材都能在最合适的顺序出场，口播内容要与所配画面高度吻合。\n"
         )
         default_source = "llm"
@@ -191,7 +206,7 @@ def direct_storyboard(
         '      "text": "该镜头的口播文案（口语化、自然简短）",\n'
         '      "title": "屏幕短标题（4~10字，不需要可留空）",\n'
         '      "effect": "zoom_in | zoom_out | kenburns | none",\n'
-        '      "transition": "fade | dissolve | slideleft | circleopen | zoomin",\n'
+        '      "transition": "natural | dissolve | fade | slideleft | circleopen | zoomin | none",\n'
         '      "reason": "10字以内说明为何这样配画面"\n'
         "    }\n"
         "  ]\n"
@@ -206,7 +221,8 @@ def direct_storyboard(
             ],
             override=override, temperature=0.5, max_tokens=2000, timeout=120, json_mode=True,
         )
-    except Exception:
+    except Exception as e1:
+        logger.warning("AI 导演 json_mode 调用失败，尝试降级重试: %s", e1)
         # 部分兼容接口不支持 response_format=json_object，降级不带 json_mode 重试一次
         try:
             raw = providers.chat(
@@ -216,7 +232,8 @@ def direct_storyboard(
                 ],
                 override=override, temperature=0.5, max_tokens=2000, timeout=120, json_mode=False,
             )
-        except Exception:
+        except Exception as e2:
+            logger.warning("AI 导演降级重试仍失败: %s", e2)
             return None
 
     data = _parse_json_obj(raw)
@@ -238,9 +255,9 @@ def direct_storyboard(
         eff = str(sh.get("effect") or "").strip()
         if eff not in VALID_EFFECTS:
             eff = (getattr(a, "vision_meta", None) or {}).get("suggested_effect") or "kenburns"
-        trans = str(sh.get("transition") or "fade").strip()
+        trans = str(sh.get("transition") or "natural").strip()
         if trans not in VALID_TRANSITIONS:
-            trans = "fade"
+            trans = "natural"
         need = estimate_duration(text)
         start = 0.0
         if a.kind == "video" and a.duration > 0:

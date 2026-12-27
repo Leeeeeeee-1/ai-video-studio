@@ -1,7 +1,9 @@
 """渲染管线：TTS → 分镜裁剪 → 数字人 → 转场/字幕/标题/进度条/片头片尾 → 混音输出。"""
 from __future__ import annotations
 
+import concurrent.futures
 import math
+import os
 import random
 import re
 import shutil
@@ -12,14 +14,29 @@ from pathlib import Path
 from typing import Callable
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
 
 from . import bgm as bgm_lib
 from . import cancel
 from . import tts
 from .avatar import AvatarStream
-from .config import find_cjk_font, ffmpeg_exe, load_settings
+from .config import ffmpeg_exe, load_settings
 from .ffmpeg_utils import probe_media, run
+from .graphics import (  # noqa: F401 — re-exported for backward compatibility
+    ASS_EVENT_HEADER,
+    ASS_HEADER,
+    FONT_PATH,
+    _ass_color,
+    _ass_time,
+    _escape_ass,
+    _font,
+    _fontname,
+    _hex_to_rgb,
+    _wrap_cjk,
+    build_ass,
+    make_card,
+    make_placeholder,
+)
 from .matcher import match_segments
 from .models import Project, ScriptSegment, ThemeConfig
 from .script_gen import split_sentences
@@ -27,7 +44,6 @@ from .store import abs_path, audio_dir, load_project, project_dir, project_lock,
 from .themes import get_theme
 
 FF = ffmpeg_exe()
-FONT_PATH = find_cjk_font() or ""
 
 # ffmpeg xfade 全部 58 种转场（实测自 ffmpeg 7.1）
 XFADE_TRANSITIONS: tuple[str, ...] = (
@@ -47,33 +63,6 @@ RANDOM_TRANSITIONS: tuple[str, ...] = (
     "wipeleft", "wiperight", "smoothleft", "smoothright", "circleopen", "circleclose",
     "radial", "zoomin", "fadewhite", "diagtl", "diagbr", "horzopen", "vertopen",
 )
-
-
-def _font(size: int) -> ImageFont.FreeTypeFont:
-    try:
-        if FONT_PATH:
-            return ImageFont.truetype(FONT_PATH, size)
-    except Exception:
-        pass
-    return ImageFont.load_default()
-
-
-def _hex_to_rgb(h: str) -> tuple[int, int, int]:
-    h = (h or "#000000").strip().lstrip("#")
-    if len(h) == 8:
-        h = h[:6]
-    if len(h) == 3:
-        h = "".join(c * 2 for c in h)
-    try:
-        return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))  # type: ignore
-    except Exception:
-        return (0, 0, 0)
-
-
-def _ass_color(hex_color: str, alpha: int = 0) -> str:
-    """ASS 颜色 &HAABBGGRR（alpha 0 不透明，255 全透明）。"""
-    r, g, b = _hex_to_rgb(hex_color)
-    return f"&H{alpha:02X}{b:02X}{g:02X}{r:02X}"
 
 
 # ----------------------------- 进度回调 -----------------------------
@@ -99,207 +88,6 @@ class Progress:
                          "detail": self.detail, "log": self.logs[-4:]})
             except Exception:
                 pass
-
-
-# ----------------------------- 卡片/占位图 -----------------------------
-
-def _wrap_cjk(text: str, max_chars: int) -> list[str]:
-    max_chars = max(1, max_chars)
-    out, line = [], ""
-    for ch in text:
-        if ch == "\n":
-            out.append(line)
-            line = ""
-            continue
-        line += ch
-        if len(line) >= max_chars:
-            out.append(line)
-            line = ""
-    if line:
-        out.append(line)
-    return out or [""]
-
-
-def make_card(theme: ThemeConfig, title: str, subtitle: str = "", badge: str = "",
-              cta: str = "", kind: str = "intro") -> Image.Image:
-    """生成片头/片尾卡片（RGB 图像）。"""
-    W, H = theme.width, theme.height
-    bg = _hex_to_rgb(theme.bg)
-    acc = _hex_to_rgb(theme.accent)
-    txt = _hex_to_rgb(theme.text_color)
-    # 纵向渐变底（NumPy 向量化生成）
-    top = np.array([min(255, int(c * 1.35 + 14)) for c in bg], dtype=np.float32)
-    bot = np.array(bg, dtype=np.float32)
-    f = np.linspace(0.0, 1.0, max(1, H), dtype=np.float32)[:, None]
-    grad = (top * (1.0 - f) + bot * f).astype(np.uint8)
-    arr = np.broadcast_to(grad[:, None, :], (H, W, 3)).copy()
-    img = Image.fromarray(arr, mode="RGB")
-    # 装饰圆（叠加半透明）
-    deco = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    dd = ImageDraw.Draw(deco)
-    dd.ellipse([int(W * 0.62), int(-H * 0.35), int(W * 1.35), int(H * 0.65)], fill=(*acc, 44))
-    dd.ellipse([int(-W * 0.25), int(H * 0.62), int(W * 0.35), int(H * 1.4)], fill=(*acc, 28))
-    img = Image.alpha_composite(img.convert("RGBA"), deco).convert("RGB")
-    d = ImageDraw.Draw(img)
-
-    base = min(W, H)
-    title_size = int(base * (0.085 if kind == "intro" else 0.075))
-    tfont = _font(title_size)
-    max_chars = max(6, int(W * 0.82 / (title_size * 1.02)))
-    lines = _wrap_cjk(title, max_chars)
-    line_h = int(title_size * 1.32)
-    total_h = line_h * len(lines)
-    y = (H - total_h) // 2 - int(base * 0.05)
-    for ln in lines:
-        tw = d.textlength(ln, font=tfont)
-        x = (W - tw) // 2
-        d.text((x + 3, y + 4), ln, font=tfont, fill=(0, 0, 0))
-        d.text((x, y), ln, font=tfont, fill=txt)
-        y += line_h
-    # 强调短线
-    bar_w = int(base * 0.12)
-    by = y + int(base * 0.02)
-    d.rounded_rectangle([(W - bar_w) // 2, by, (W + bar_w) // 2, by + max(6, int(base * 0.012))],
-                        radius=4, fill=acc)
-    if subtitle:
-        sfont = _font(int(base * 0.038))
-        ys = by + int(base * 0.05)
-        for ln in _wrap_cjk(subtitle, max(10, int(W * 0.8 / (base * 0.04)))):
-            tw = d.textlength(ln, font=sfont)
-            d.text(((W - tw) // 2, ys), ln, font=sfont, fill=txt)
-            ys += int(base * 0.055)
-    if badge:
-        bfont = _font(int(base * 0.026))
-        tw = d.textlength(badge, font=bfont)
-        pad = int(base * 0.014)
-        bx0, by0 = (W - tw) // 2 - pad, int(base * 0.10)
-        d.rounded_rectangle([bx0, by0, bx0 + tw + pad * 2, by0 + int(base * 0.052)], radius=20, fill=acc)
-        d.text(((W - tw) // 2, by0 + int(base * 0.010)), badge, font=bfont, fill=(255, 255, 255))
-    if cta:
-        cfont = _font(int(base * 0.042))
-        tw = d.textlength(cta, font=cfont)
-        cy = H - int(base * 0.17)
-        pad_x, pad_y = int(base * 0.045), int(base * 0.014)
-        d.rounded_rectangle([(W - tw) // 2 - pad_x, cy - pad_y,
-                             (W + tw) // 2 + pad_x, cy + int(base * 0.06) + pad_y],
-                            radius=int(base * 0.045), fill=acc)
-        d.text(((W - tw) // 2, cy), cta, font=cfont, fill=(255, 255, 255))
-    return img
-
-
-def make_placeholder(theme: ThemeConfig, text: str) -> Image.Image:
-    """无匹配素材时的占位画面。"""
-    W, H = theme.width, theme.height
-    bg = _hex_to_rgb(theme.bg)
-    acc = _hex_to_rgb(theme.accent)
-    txt = _hex_to_rgb(theme.text_color)
-    img = Image.new("RGB", (W, H), bg)
-    deco = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    dd = ImageDraw.Draw(deco)
-    dd.ellipse([int(W * 0.55), int(-H * 0.45), int(W * 1.3), int(H * 0.75)], fill=(*acc, 40))
-    img = Image.alpha_composite(img.convert("RGBA"), deco).convert("RGB")
-    d = ImageDraw.Draw(img)
-    base = min(W, H)
-    f = _font(int(base * 0.058))
-    lines = _wrap_cjk(text, max(8, int(W * 0.8 / (base * 0.062))))[:3]
-    y = (H - len(lines) * int(base * 0.078)) // 2
-    for ln in lines:
-        tw = d.textlength(ln, font=f)
-        d.text(((W - tw) // 2, y), ln, font=f, fill=txt)
-        y += int(base * 0.078)
-    return img
-
-
-# ----------------------------- ASS 字幕 -----------------------------
-
-ASS_HEADER = """[Script Info]
-ScriptType: v4.00+
-PlayResX: {w}
-PlayResY: {h}
-WrapStyle: 0
-ScaledBorderAndShadow: yes
-
-[V4+ Styles]
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-"""
-ASS_EVENT_HEADER = """
-[Events]
-Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-"""
-
-_FONT_NAME_CACHE: str | None = None
-
-
-def _fontname() -> str:
-    global _FONT_NAME_CACHE
-    if _FONT_NAME_CACHE:
-        return _FONT_NAME_CACHE
-    name = "Hiragino Sans GB"
-    low = Path(FONT_PATH).name.lower() if FONT_PATH else ""
-    if "hiragino" in low:
-        name = "Hiragino Sans GB"
-    elif "heiti" in low:
-        name = "Heiti SC"
-    elif "pingfang" in low:
-        name = "PingFang SC"
-    elif "songti" in low:
-        name = "Songti SC"
-    elif "noto" in low:
-        name = "Noto Sans CJK SC"
-    elif "arial unicode" in low:
-        name = "Arial Unicode MS"
-    _FONT_NAME_CACHE = name
-    return name
-
-
-def _ass_time(t: float) -> str:
-    t = max(0.0, t)
-    h = int(t // 3600)
-    m = int((t % 3600) // 60)
-    s = t % 60
-    return f"{h}:{m:02d}:{s:05.2f}"
-
-
-def _escape_ass(text: str) -> str:
-    return text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}").replace("\n", "\\N")
-
-
-def build_ass(theme: ThemeConfig, events: list[dict]) -> str:
-    """events: [{start, end, style, text}]；style 为 Default/Title/Mono/Big。"""
-    W, H = theme.width, theme.height
-    base = min(W, H)
-    sub_size = int(theme.sub_size * (base / 720))
-    title_size = int(theme.title_size * (base / 720))
-    sub_align = {"bottom": 2, "middle": 5, "top": 8}.get(theme.sub_position, 2)
-    m_v = int(base * 0.06)
-    styles = [
-        # Default: 白字 + 半透明底条（BorderStyle=3）
-        f"Style: Default,{_fontname()},{sub_size},{_ass_color(theme.sub_color)},&H000000FF,"
-        f"{_ass_color(theme.sub_bg, 0)},&H00000000,-1,0,0,0,100,100,0,0,3,"
-        f"{int(sub_size * 0.30)},0,{sub_align},{m_v},{m_v},{int(base * 0.075)},1",
-        # Title: 标题文字（左上角强调色粗体条底）
-        f"Style: Title,{_fontname()},{title_size},{_ass_color(theme.text_color)},&H000000FF,"
-        f"{_ass_color(theme.accent, 0)},&H00000000,-1,0,0,0,100,100,1,0,3,"
-        f"{int(title_size * 0.40)},0,7,{int(base * 0.05)},{int(base * 0.05)},{int(base * 0.075)},1",
-        # Mono: 水印/角标
-        f"Style: Mono,{_fontname()},{int(base * 0.024)},{_ass_color('#FFFFFF', 120)},&H000000FF,"
-        f"&H00000000,&H00000000,0,0,0,0,100,100,1,0,1,1,0,9,{int(base * 0.04)},{int(base * 0.04)},"
-        f"{int(base * 0.03)},1",
-        # Big: 占位大字
-        f"Style: Big,{_fontname()},{int(base * 0.06)},{_ass_color(theme.text_color)},&H000000FF,"
-        f"&H00000000,&H00000000,-1,0,0,0,100,100,1,0,1,2,0,5,40,40,40,1",
-    ]
-    head = ASS_HEADER.format(w=W, h=H) + "\n".join(styles) + ASS_EVENT_HEADER
-    ev_lines = []
-    for e in events:
-        if not e.get("text"):
-            continue
-        st = e.get("style", "Default")
-        ev_lines.append(
-            f"Dialogue: 0,{_ass_time(e['start'])},{_ass_time(e['end'])},{st},,0,0,0,,"
-            f"{_escape_ass(e['text'])}"
-        )
-    return head + "\n".join(ev_lines) + "\n"
 
 
 # ----------------------------- 音频工具 -----------------------------
@@ -329,15 +117,20 @@ def _write_wav_mono(path: Path, data: np.ndarray, sr: int = 44100) -> None:
 
 # ----------------------------- 每句时长/留白 -----------------------------
 
-PAD_HEAD = 0.50   # 每句配音开始前的留白（给转场和呼吸）
-PAD_TAIL = 0.30   # 配音结束到下一句的留白
+PAD_HEAD = 0.14   # 实拍口播节奏：紧凑自然呼吸留白，避免 PPT 式冷场
+PAD_TAIL = 0.18   # 句尾短促留白，衔接下一镜头
+
+# 实拍电影感调色与微胶片颗粒（让不同来源素材呈现统一相机质感，消除生硬数码/幻灯片感）
+CINEMATIC_GRADE = "eq=contrast=1.04:saturation=1.06:brightness=0.01,vignette=PI/7,noise=alls=3:allf=t+u"
 
 
 # ----------------------------- 主流程 -----------------------------
 
 def prepare_segments(project: Project, voice: str, rate: str,
                      progress: Progress, force_tts: bool = False) -> list[dict]:
-    """文案拆句、配音、生成字幕块（相对句子）。无文案的粗剪分镜（duration 已定）跳过配音。"""
+    """文案拆句、并发配音、生成字幕块（相对句子）。无文案的粗剪分镜（duration 已定）跳过配音。"""
+    import hashlib
+
     if not project.script.strip() and not project.segments:
         raise RuntimeError("文案为空：请先输入文案或生成文案")
     if project.segments:
@@ -347,35 +140,82 @@ def prepare_segments(project: Project, voice: str, rate: str,
     if not segs:
         raise RuntimeError("文案拆句后为空")
     adir = audio_dir(project.id)
+    adir.mkdir(parents=True, exist_ok=True)
+
+    todo: list[tuple[int, dict, str]] = []
+    completed = 0
+    total = max(1, len(segs))
     for i, s in enumerate(segs):
         s.setdefault("id", f"seg{i:02d}")
-        s.setdefault("transition", (project.theme or {}).get("transition") or "fade")
+        s.setdefault("transition", (project.theme or {}).get("transition") or "natural")
         s.setdefault("effect", "zoom_in" if i % 3 == 0 else ("zoom_out" if i % 3 == 1 else "kenburns"))
         s.setdefault("title", "")
         s.setdefault("avatar", True)
         text = str(s.get("text") or "").strip()
         if not text:
-            # 粗剪分镜：无配音，使用已有时长
             s["audio_path"] = None
             s["audio_duration"] = 0.0
             s["subtitle_chunks"] = []
             if float(s.get("duration") or 0) <= 0:
                 s["duration"] = 3.0
-            progress.update(0.05 + 0.15 * (i + 1) / len(segs), "配音", f"跳过静音分镜 {i + 1}/{len(segs)}")
+            completed += 1
+            progress.update(0.05 + 0.15 * completed / total, "配音", f"跳过静音分镜 {completed}/{total}")
             continue
         ap = abs_path(project.id, s.get("audio_path"))
         reusable = (not force_tts) and tts.audio_is_reusable(s, voice, rate) and bool(ap and ap.exists())
         if reusable:
-            progress.update(0.05 + 0.15 * (i + 1) / len(segs), "配音", f"复用配音 {i + 1}/{len(segs)}")
+            completed += 1
+            progress.update(0.05 + 0.15 * completed / total, "配音", f"复用配音 {completed}/{total}")
             continue
-        progress.update(0.05 + 0.15 * i / len(segs), "配音",
-                        f"合成第 {i + 1}/{len(segs)} 句: {text[:18]}")
-        r = tts.synthesize_segment(text, voice, rate, adir, s["id"])
-        s["audio_path"] = str(Path(r["audio_path"]).relative_to(project_dir(project.id)))
-        s["audio_duration"] = r["duration"]
-        s["subtitle_chunks"] = r["chunks"]
-        s["audio_voice"] = voice
-        s["audio_rate"] = rate
+        todo.append((i, s, text))
+
+    cancel_ev = cancel.get_event()
+
+    def _synth_one(item: tuple[int, dict, str]) -> tuple[int, dict, str]:
+        idx, seg_dict, text = item
+        cancel.set_event(cancel_ev)
+        try:
+            cancel.check()
+            r = tts.synthesize_segment(text, voice, rate, adir, f"{seg_dict['id']}_{int(time.time() * 1000) % 100000}")
+            wav = Path(r["audio_path"])
+            try:
+                dst = adir / f"{hashlib.sha1(wav.read_bytes()).hexdigest()[:12]}.wav"
+                if dst != wav:
+                    wav.replace(dst)
+                    wav = dst
+            except Exception:
+                pass
+            return idx, {
+                "audio_path": str(wav.relative_to(project_dir(project.id))),
+                "audio_duration": r["duration"],
+                "subtitle_chunks": r["chunks"],
+                "audio_voice": voice,
+                "audio_rate": rate,
+            }, text
+        finally:
+            cancel.set_event(None)
+
+    if todo:
+        workers = max(1, min(3, len(todo)))
+        if workers == 1:
+            idx, patch, text = _synth_one(todo[0])
+            segs[idx].update(patch)
+            completed += 1
+            progress.update(0.05 + 0.15 * completed / total, "配音", f"完成 {completed}/{total} 句: {text[:18]}")
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = {pool.submit(_synth_one, item): item for item in todo}
+                try:
+                    for fut in concurrent.futures.as_completed(futs):
+                        cancel.check()
+                        idx, patch, text = fut.result()
+                        segs[idx].update(patch)
+                        completed += 1
+                        progress.update(0.05 + 0.15 * completed / total, "配音", f"完成 {completed}/{total} 句: {text[:18]}")
+                except Exception:
+                    for f in futs:
+                        f.cancel()
+                    raise
     return segs
 
 
@@ -392,47 +232,133 @@ def _make_still_video(img: Image.Image, dst: Path, dur: float, W: int, H: int, F
         raise RuntimeError(f"静态片段生成失败: {r.stderr[-400:]}")
 
 
+def _extract_ambient_audio(asset_path: Path, start: float, dur: float, dst_wav: Path) -> Path | None:
+    """提取实拍视频的原声环境音（淡入淡出，供最终混音作为低音量实景底噪）。"""
+    fade_out_st = max(0.0, dur - 0.15)
+    cmd = [
+        FF, "-hide_banner", "-loglevel", "error", "-y",
+        "-ss", f"{max(0.0, start):.3f}", "-t", f"{dur:.3f}", "-i", str(asset_path),
+        "-vn", "-af", f"afade=t=in:st=0:d=0.12,afade=t=out:st={fade_out_st:.3f}:d=0.15",
+        "-ar", "44100", "-ac", "1", "-c:a", "pcm_s16le", str(dst_wav),
+    ]
+    try:
+        r = run(cmd, timeout=180)
+        if r.returncode == 0 and dst_wav.exists() and dst_wav.stat().st_size > 1000:
+            return dst_wav
+    except cancel.Cancelled:
+        raise
+    except Exception:
+        pass
+    dst_wav.unlink(missing_ok=True)
+    return None
+
+
+def _needs_blur_fill(asset_w: int, asset_h: int, target_w: int, target_h: int) -> bool:
+    """当素材与目标画幅长宽比偏差 ≥1.55 倍（如竖屏素材进横屏或横屏进竖屏）时启用毛玻璃适配，避免暴力裁切主体。"""
+    if asset_w <= 0 or asset_h <= 0 or target_w <= 0 or target_h <= 0:
+        return False
+    src_ar = asset_w / asset_h
+    dst_ar = target_w / target_h
+    return max(src_ar / dst_ar, dst_ar / src_ar) >= 1.55
+
+
 def _render_segment_clip(asset_path: Path, kind: str, start: float, dur: float,
-                         W: int, H: int, FPS: int, effect: str, dst: Path) -> None:
-    """把单个素材裁成统一规格 + 画面效果；素材不足时补帧克隆，保证片段时长精确等于 dur。"""
+                         W: int, H: int, FPS: int, effect: str, dst: Path,
+                         has_audio: bool = False, asset_dur: float = 0.0,
+                         asset_w: int = 0, asset_h: int = 0) -> Path | None:
+    """把单个素材裁成统一规格：
+    - 实拍视频：保留原生镜头运动 + 统一微电影调色/颗粒（不强加机械 zoompan），
+      素材略短于口播时用轻微慢放（≤1.45x）或无缝循环替代静帧冻结，并提取原声环境音；
+    - 静帧图片：施加自然手持微晃与缓动呼吸运镜 + 微胶片颗粒，消除幻灯片感；
+    - 跨画幅素材（如竖拍进横屏）：自动采用柔焦毛玻璃背景 + 完整前景，避免裁掉主体或出现黑边。
+    """
     vf_core = (f"scale={W}:{H}:force_original_aspect_ratio=increase,"
                f"crop={W}:{H},setsar=1,fps={FPS}")
     pad = f"tpad=stop_mode=clone:stop_duration={max(0.0, dur):.3f}"
-    effect_vf = _effect_filter(effect, W, H, FPS, pad) if effect in ("zoom_in", "zoom_out", "kenburns") else None
+    loop_video = False
+    slowmo_filter = ""
+    if kind == "video":
+        avail = max(0.0, asset_dur - start) if asset_dur > 0 else dur
+        if 0.5 < avail < dur - 0.08:
+            ratio = dur / avail
+            if ratio <= 1.45:
+                # 轻柔电影慢放，保持全程丝滑流动无静帧
+                slowmo_filter = f"setpts={ratio:.4f}*PTS,"
+            else:
+                loop_video = True
 
-    def _run(vf: str):
+    use_blur_fill = _needs_blur_fill(asset_w, asset_h, W, H)
+    primary_fc: str | None = None
+    primary_vf = ""
+    if use_blur_fill:
+        primary_fc = (
+            f"[0:v]{slowmo_filter}split=2[bg][fg];"
+            f"[bg]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},"
+            f"gblur=sigma=24,eq=brightness=-0.10:saturation=0.92[b];"
+            f"[fg]scale={W}:{H}:force_original_aspect_ratio=decrease[f];"
+            f"[b][f]overlay=(W-w)/2:(H-h)/2,setsar=1,fps={FPS},{CINEMATIC_GRADE},{pad}[vout]"
+        )
+    elif kind == "video":
+        primary_vf = f"{slowmo_filter}{vf_core},{CINEMATIC_GRADE},{pad}"
+    else:
+        primary_vf = (
+            _effect_filter(effect, W, H, FPS, dur, pad)
+            if effect in ("zoom_in", "zoom_out", "kenburns")
+            else f"{vf_core},{CINEMATIC_GRADE},{pad}"
+        )
+
+    def _run(vf: str = "", fc: str | None = None):
         cmd = [FF, "-hide_banner", "-loglevel", "error", "-y"]
         if kind == "image":
             cmd += ["-loop", "1", "-t", f"{dur:.3f}", "-i", str(asset_path)]
+        elif loop_video:
+            cmd += ["-stream_loop", "-1", "-t", f"{dur:.3f}", "-i", str(asset_path)]
         else:
             cmd += ["-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", str(asset_path)]
-        cmd += ["-vf", vf, "-t", f"{dur:.3f}", "-an", "-c:v", "libx264",
+        if fc:
+            cmd += ["-filter_complex", fc, "-map", "[vout]"]
+        else:
+            cmd += ["-vf", vf]
+        cmd += ["-t", f"{dur:.3f}", "-an", "-c:v", "libx264",
                 "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", str(dst)]
         return run(cmd, timeout=1200)
 
     def _valid() -> bool:
         return dst.exists() and dst.stat().st_size > 0 and abs(probe_media(dst).get("duration", 0.0) - dur) <= 0.15
 
-    r = _run(effect_vf or f"{vf_core},{pad}")
-    if r.returncode == 0 and _valid():
-        return
-    # 兜底：去掉效果重试
-    r2 = _run(f"{vf_core},{pad}")
-    if r2.returncode != 0 or not _valid():
-        raise RuntimeError(f"分镜裁剪失败: {r.stderr[-300:]} | {r2.stderr[-300:]}")
+    r = _run(vf=primary_vf, fc=primary_fc)
+    if not (r.returncode == 0 and _valid()):
+        # 兜底：去掉特效/调色重试
+        r2 = _run(vf=f"{vf_core},{pad}")
+        if r2.returncode != 0 or not _valid():
+            raise RuntimeError(f"分镜裁剪失败: {r.stderr[-300:]} | {r2.stderr[-300:]}")
+
+    if kind == "video" and has_audio:
+        return _extract_ambient_audio(asset_path, start, dur, dst.with_suffix(".amb.wav"))
+    return None
 
 
-def _effect_filter(effect: str, W: int, H: int, FPS: int, pad: str) -> str:
-    """Ken Burns / 推拉效果滤镜链（先放大 1.25 倍避免 zoompan 边缘抖动）。"""
-    up_w, up_h = int(W * 1.25), int(H * 1.25)
+def _effect_filter(effect: str, W: int, H: int, FPS: int, dur: float, pad: str) -> str:
+    """图片自然手持呼吸运镜（缓动缩放 + 轻微手持漂移 + 电影感颗粒，消除机械幻灯片感）。"""
+    up_w, up_h = int(W * 1.28), int(H * 1.28)
+    total_frames = max(1, int(round(max(0.5, dur) * FPS)))
+    # 轻微手持呼吸抖动（约 ±0.6% 画面幅度，自然不晕）
+    sway_y = f"sin(on*2*PI/{max(24, FPS * 3)})*ih*0.006"
     if effect == "zoom_in":
-        zexpr, xexpr, yexpr = "min(1.0+0.12*on/(24*5),1.12)", "iw/2-(iw/zoom/2)", "ih/2-(ih/zoom/2)"
+        zexpr = f"min(1.0+0.12*on/{total_frames},1.12)"
+        xexpr = "iw/2-(iw/zoom/2)"
+        yexpr = f"max(0,min(ih-ih/zoom,ih/2-(ih/zoom/2)+{sway_y}))"
     elif effect == "zoom_out":
-        zexpr, xexpr, yexpr = "max(1.12-0.12*on/(24*5),1.0)", "iw/2-(iw/zoom/2)", "ih/2-(ih/zoom/2)"
+        zexpr = f"max(1.12-0.12*on/{total_frames},1.0)"
+        xexpr = "iw/2-(iw/zoom/2)"
+        yexpr = f"max(0,min(ih-ih/zoom,ih/2-(ih/zoom/2)+{sway_y}))"
     else:
-        zexpr, xexpr, yexpr = "min(1.0+0.10*on/(24*5),1.10)", "iw/4", "ih/2-(ih/zoom/2)"
+        zexpr = f"min(1.0+0.10*on/{total_frames},1.10)"
+        xexpr = f"(iw-iw/zoom)*min(on/{total_frames},1.0)"
+        yexpr = f"max(0,min(ih-ih/zoom,ih/2-(ih/zoom/2)+{sway_y}))"
     return (f"scale={up_w}:{up_h}:force_original_aspect_ratio=increase,crop={up_w}:{up_h},"
-            f"setsar=1,fps={FPS},zoompan=z='{zexpr}':x='{xexpr}':y='{yexpr}':d=1:s={W}x{H}:fps={FPS},{pad}")
+            f"setsar=1,fps={FPS},zoompan=z='{zexpr}':x='{xexpr}':y='{yexpr}':d=1:s={W}x{H}:fps={FPS},"
+            f"{CINEMATIC_GRADE},{pad}")
 
 
 def _mix_voice_track(placements: list[tuple[float, Path]], total_dur: float, dst: Path,
@@ -467,12 +393,13 @@ def _make_avatar_track(work: Path, dst: Path, theme: ThemeConfig, avatar_cfg: di
                        window: tuple[float, float] | None = None) -> None:
     """整段数字人素材：ProRes 4444 带 alpha，口型由配音振幅驱动；窗口外输出透明帧。"""
     style = avatar_cfg.get("style", "professional")
+    avatar_id = avatar_cfg.get("avatar_id") or None
     out_sz = int(theme.height * 0.62) if full else 360
     out_sz = max(220, min(1080, out_sz // 2 * 2))
     env = tts.audio_envelope(work / "voice_full.wav", 0.04) if (work / "voice_full.wav").exists() else []
     speaking_ranges = [(st, st + _wav_duration(p)) for st, p in placements]
     stream = AvatarStream(style, out_sz, card_bg=True, fps=FPS, envelope=env,
-                          step=0.04, speaking_ranges=speaking_ranges)
+                          step=0.04, speaking_ranges=speaking_ranges, avatar_id=avatar_id)
     n = int(math.ceil(total_dur * FPS))
     # 预生成透明帧
     from PIL import Image as _Image
@@ -683,27 +610,77 @@ def _render_project_in_work(
         clips.append({"path": work / "intro.mp4", "duration": intro_dur, "transition": "none",
                       "audio_path": None, "is_card": True})
 
-    # 4) 分镜裁剪
+    # 4) 分镜裁剪（并发编码，显著缩短多镜头渲染耗时；先按顺序消费 rng 保证混剪种子可复现）
     total_seg = len(segs)
+    asset_map = {a.id: a for a in project.assets}
+    seg_tasks: list[tuple[int, dict, object, Path, Path | None, float]] = []
     for i, s in enumerate(segs):
         dur = float(s["duration"])
-        asset = next((a for a in project.assets if a.id == s.get("asset_id")), None)
-        clip_path = work / f"seg_{i:02d}.mp4"
-        progress.update(0.28 + 0.30 * i / total_seg, "剪辑分镜",
-                        f"裁剪第 {i + 1}/{total_seg} 镜: {s['text'][:16]}")
         if variant is not None:
             # 混剪变体：随机转场 + 随机画面效果（用 variant 作种子，可复现）
             s["transition"] = rng.choice(RANDOM_TRANSITIONS)
             s["effect"] = rng.choice(["zoom_in", "zoom_out", "kenburns", "kenburns"])
+        asset = asset_map.get(s.get("asset_id"))
         apath = abs_path(pid, asset.path) if asset else None
-        if asset and apath and apath.exists():
-            _render_segment_clip(apath, asset.kind, float(s.get("asset_start") or 0.0), dur,
-                                 W, H, FPS, s.get("effect") or "none", clip_path)
-        else:
-            _make_still_video(make_placeholder(theme, s["text"]), clip_path, dur, W, H, FPS)
-        clips.append({"path": clip_path, "duration": dur,
-                      "transition": s.get("transition") or theme.transition,
-                      "audio_path": s.get("audio_path"), "is_card": False})
+        clip_path = work / f"seg_{i:02d}.mp4"
+        seg_tasks.append((i, s, asset, clip_path, apath, dur))
+
+    cancel_ev = cancel.get_event()
+
+    def _render_one_seg(task: tuple[int, dict, object, Path, Path | None, float]) -> tuple[int, dict]:
+        i, s, asset, clip_path, apath, dur = task
+        cancel.set_event(cancel_ev)
+        try:
+            cancel.check()
+            amb_wav: Path | None = None
+            if asset and apath and apath.exists():
+                amb_wav = _render_segment_clip(
+                    apath, asset.kind, float(s.get("asset_start") or 0.0), dur,
+                    W, H, FPS, s.get("effect") or "none", clip_path,
+                    has_audio=bool(getattr(asset, "has_audio", False)),
+                    asset_dur=float(getattr(asset, "duration", 0.0) or 0.0),
+                    asset_w=int(getattr(asset, "width", 0) or 0),
+                    asset_h=int(getattr(asset, "height", 0) or 0),
+                )
+            else:
+                _make_still_video(make_placeholder(theme, s["text"]), clip_path, dur, W, H, FPS)
+            return i, {
+                "path": clip_path,
+                "duration": dur,
+                "transition": s.get("transition") or theme.transition,
+                "audio_path": s.get("audio_path"),
+                "ambient_path": amb_wav,
+                "is_card": False,
+            }
+        finally:
+            cancel.set_event(None)
+
+    max_workers = max(1, min(4, total_seg, os.cpu_count() or 2))
+    seg_clips: list[dict | None] = [None] * total_seg
+    completed = 0
+    if max_workers == 1:
+        for task in seg_tasks:
+            idx_i, clip_info = _render_one_seg(task)
+            seg_clips[idx_i] = clip_info
+            completed += 1
+            progress.update(0.28 + 0.30 * completed / max(1, total_seg), "剪辑分镜",
+                            f"已完成 {completed}/{total_seg} 镜: {task[1]['text'][:16]}")
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futs = {pool.submit(_render_one_seg, t): t for t in seg_tasks}
+            try:
+                for fut in concurrent.futures.as_completed(futs):
+                    cancel.check()
+                    idx_i, clip_info = fut.result()
+                    seg_clips[idx_i] = clip_info
+                    completed += 1
+                    progress.update(0.28 + 0.30 * completed / max(1, total_seg), "剪辑分镜",
+                                    f"已完成 {completed}/{total_seg} 镜: {futs[fut][1]['text'][:16]}")
+            except Exception:
+                for f in futs:
+                    f.cancel()
+                raise
+    clips.extend([c for c in seg_clips if c is not None])
 
     # 5) 片尾
     outro_dur = 2.0
@@ -713,7 +690,7 @@ def _render_project_in_work(
         _make_still_video(oc, work / "outro.mp4", outro_dur, W, H, FPS)
         clips.append({"path": work / "outro.mp4", "duration": outro_dur,
                       "transition": rng.choice(RANDOM_TRANSITIONS) if variant is not None else theme.transition,
-                      "audio_path": None, "is_card": True})
+                      "audio_path": None, "ambient_path": None, "is_card": True})
 
     # 混剪变体：每版随机配一首内置 BGM（除非显式关闭 BGM）
     if variant is not None and theme.bgm != "none":
@@ -722,12 +699,22 @@ def _render_project_in_work(
             theme.bgm = picked.name
             theme.bgm_volume = float(theme.bgm_volume or 0.15)
 
-    # 6) 时间轴 + xfade 事件（转场重叠计入时间轴，避免片段错位）
+    # 6) 时间轴 + xfade 事件（实拍自然剪辑：以直切为主、偶发 0.16s 柔和叠化，告别 PPT 式慢转场）
     xfade_events: list[tuple[int, float, float]] = []
     timeline_len = 0.0
     for i, c in enumerate(clips):
-        trans = c.get("transition") or "fade"
-        td = 0.0 if i == 0 or trans in ("none", "", None) else 0.40
+        trans = c.get("transition") or "natural"
+        if i == 0 or trans in ("none", "cut", "", None):
+            td = 0.0
+        elif trans == "natural":
+            # 实拍节奏：大部分镜间利落直切，每 3 镜点缀一次 0.16s 柔和叠化
+            if i % 3 == 0:
+                c["transition"] = "dissolve"
+                td = 0.16
+            else:
+                td = 0.0
+        else:
+            td = 0.22
         if i == 0:
             c["start"] = 0.0
             timeline_len = c["duration"]
@@ -741,8 +728,9 @@ def _render_project_in_work(
             timeline_len = timeline_len + c["duration"]
     total_dur = round(timeline_len, 3)
 
-    # 配音摆位（每句起点 = clip 起点 + PAD_HEAD）
+    # 配音摆位（每句起点 = clip 起点 + PAD_HEAD）与实拍原声环境音摆位
     placements: list[tuple[float, Path]] = []
+    ambient_placements: list[tuple[float, Path]] = []
     seg_timeline: list[dict] = []
     clip_i = 1 if intro_added else 0
     for s in segs:
@@ -750,6 +738,9 @@ def _render_project_in_work(
         ap = abs_path(pid, s.get("audio_path"))
         if ap and ap.exists():
             placements.append((c["start"] + PAD_HEAD, ap))
+        amb = c.get("ambient_path")
+        if amb and Path(amb).exists():
+            ambient_placements.append((c["start"], Path(amb)))
         seg_timeline.append({
             "id": s["id"], "text": s["text"], "start": round(c["start"] + PAD_HEAD, 2),
             "clip_start": c["start"], "duration": round(s["duration"], 2),
@@ -758,10 +749,14 @@ def _render_project_in_work(
         })
         clip_i += 1
 
-    # 7) 配音总轨
-    progress.update(0.60, "混音", "拼接配音音轨")
+    # 7) 配音总轨 + 实拍环境音总轨
+    progress.update(0.60, "混音", "拼接配音与实拍环境音轨")
     voice_wav = work / "voice_full.wav"
     _mix_voice_track(placements, total_dur, voice_wav)
+    ambient_wav: Path | None = None
+    if ambient_placements:
+        ambient_wav = work / "ambient_full.wav"
+        _mix_voice_track(ambient_placements, total_dur, ambient_wav)
 
     # 8) 数字人素材（只在正片分镜窗内显示，不压片头/片尾卡）
     avatar_mov: Path | None = None
@@ -774,9 +769,16 @@ def _render_project_in_work(
         _make_avatar_track(work, avatar_mov, theme, avatar_cfg, placements, total_dur, FPS,
                            avatar_full, progress, av_window)
 
-    # 9) ASS 字幕/标题/水印
+    # 9) ASS 字幕/标题/水印（告别每镜重复大标题条：仅渲染显式指定的分镜标题，或无片头卡时的开场电影感叠字）
     progress.update(0.76, "字幕排版", "生成字幕与标题")
     events: list[dict] = []
+    if not intro_added and theme.title_style != "none" and (theme.intro_title or "").strip():
+        events.append({
+            "start": 0.25,
+            "end": min(total_dur, 2.45),
+            "style": "Title",
+            "text": theme.intro_title.strip()[:22],
+        })
     for st in seg_timeline:
         seg = next((x for x in segs if x["id"] == st["id"]), None)
         base_t = st["start"]
@@ -789,12 +791,10 @@ def _render_project_in_work(
             })
         if theme.title_style != "none":
             ttl = (seg or {}).get("title", "").strip()
-            if not ttl:
-                ttl = re.split(r"[，。！？；,.!?;]", (seg or {}).get("text", ""))[0][:14]
             if ttl:
                 events.append({
-                    "start": st["clip_start"] + 0.35,
-                    "end": min(total_dur, st["clip_start"] + 2.9),
+                    "start": st["clip_start"] + 0.25,
+                    "end": min(total_dur, st["clip_start"] + 2.4),
                     "style": "Title",
                     "text": ttl,
                 })
@@ -804,7 +804,7 @@ def _render_project_in_work(
     ass_path.write_text(build_ass(theme, events), encoding="utf-8")
 
     # 10) 最终合成
-    progress.update(0.80, "合成输出", "合成画面/转场/字幕/音轨")
+    progress.update(0.80, "合成输出", "合成画面/转场/字幕/人声闪避混音")
     out_dir = project_dir(pid) / "output"
     out_dir.mkdir(exist_ok=True)
     ts = int(time.time())
@@ -812,7 +812,8 @@ def _render_project_in_work(
     out_path = out_dir / f"final_{ts}{suffix}.mp4"
     cover_path = out_dir / f"cover_{ts}{suffix}.jpg"
     _final_compose(clips, xfade_events, avatar_mov, avatar_full, theme, voice_wav,
-                   ass_path, work, out_path, total_dur, W, H, FPS, quality, pid, rng=rng)
+                   ass_path, work, out_path, total_dur, W, H, FPS, quality, pid,
+                   rng=rng, ambient_wav=ambient_wav)
     protect = {out_path}
     if save and variant is None and project.output:
         cur = abs_path(pid, project.output)
@@ -896,8 +897,9 @@ def _final_compose(clips: list[dict], xfade_events: list[tuple[int, float, float
                    avatar_mov: Path | None, avatar_full: bool, theme: ThemeConfig,
                    voice_wav: Path, ass_path: Path, work: Path, out_path: Path,
                    total_dur: float, W: int, H: int, FPS: int, quality: str,
-                   pid: str, rng: random.Random | None = None) -> None:
-    """最终合成：xfade 转场 + 数字人叠加 + 进度条 + ASS 字幕 + 音轨。"""
+                   pid: str, rng: random.Random | None = None,
+                   ambient_wav: Path | None = None) -> None:
+    """最终合成：xfade 转场 + 数字人叠加 + 进度条 + ASS 字幕 + 实拍环境音 + 人声闪避混音。"""
     rng = rng or random.Random()
     settings = load_settings()
     inputs: list[str] = []
@@ -932,6 +934,11 @@ def _final_compose(clips: list[dict], xfade_events: list[tuple[int, float, float
         inputs += ["-stream_loop", "-1", "-i", str(bgm_path)]
         bgm_i = idx
         idx += 1
+    amb_i = None
+    if ambient_wav and ambient_wav.exists() and ambient_wav.stat().st_size > 1000:
+        inputs += ["-i", str(ambient_wav)]
+        amb_i = idx
+        idx += 1
     voice_i = idx
     inputs += ["-i", str(voice_wav)]
     idx += 1
@@ -947,22 +954,22 @@ def _final_compose(clips: list[dict], xfade_events: list[tuple[int, float, float
     fc: list[str] = []
     for k, ci in enumerate(clip_inputs):
         fc.append(f"[{ci}:v]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},"
-                  f"setsar=1,fps={FPS},format=yuv420p,setpts=PTS-STARTPTS[v{k}]")
-    # xfade 链
+                  f"setsar=1,fps={FPS},format=yuv420p,settb=AVTB,setpts=PTS-STARTPTS[v{k}]")
+    # xfade / concat 链（统一 AVTB timebase，确保直切 concat 与叠化 xfade 混排永不冲突）
     cur = "v0"
     xmap = {i: (off, td) for i, off, td in xfade_events}
     for k in range(1, len(clips)):
         if k in xmap:
             off, td = xmap[k]
-            trans = clips[k].get("transition") or "fade"
+            trans = clips[k].get("transition") or "dissolve"
             if trans in ("random", "auto") or trans not in XFADE_TRANSITIONS:
-                trans = rng.choice(RANDOM_TRANSITIONS) if trans in ("random", "auto") else "fade"
+                trans = rng.choice(RANDOM_TRANSITIONS) if trans in ("random", "auto") else "dissolve"
             outl = f"x{k}"
-            fc.append(f"[{cur}][v{k}]xfade=transition={trans}:duration={td:.3f}:offset={off:.3f}[{outl}]")
+            fc.append(f"[{cur}][v{k}]xfade=transition={trans}:duration={td:.3f}:offset={off:.3f},settb=AVTB[{outl}]")
             cur = outl
         else:
             outl = f"j{k}"
-            fc.append(f"[{cur}][v{k}]concat=n=2:v=1:a=0[{outl}]")
+            fc.append(f"[{cur}][v{k}]concat=n=2:v=1:a=0,settb=AVTB[{outl}]")
             cur = outl
     vlabel = cur
 
@@ -997,9 +1004,9 @@ def _final_compose(clips: list[dict], xfade_events: list[tuple[int, float, float
 
     # 字幕烧录
     fc.append(f"[{vlabel}]subtitles={ass_path.name},format=yuv420p[vsub]")
-    # 片头淡入 + 片尾淡出（支持各自独立开关）
-    fade_in = min(float(theme.fade_in or 0), 1.2)
-    fade_out = min(float(theme.fade_out or 0), 1.5)
+    # 片头微淡入 + 片尾微淡出（实拍风轻柔过渡）
+    fade_in = min(float(theme.fade_in or 0), 0.5)
+    fade_out = min(float(theme.fade_out or 0), 0.8)
     fades = []
     if fade_in > 0:
         fades.append(f"fade=t=in:st=0:d={fade_in:.2f}")
@@ -1011,16 +1018,42 @@ def _final_compose(clips: list[dict], xfade_events: list[tuple[int, float, float
     else:
         vlabel = "vsub"
 
-    # 音频
+    # 音频：近麦人声母带处理 + 实拍原声环境音 + 侧链人声闪避（sidechaincompress）
+    vo_chain = (
+        f"[{voice_i}:a]highpass=f=75,"
+        f"acompressor=threshold=-18dB:ratio=2.5:attack=10:release=120:makeup=2dB,"
+        f"volume={float(theme.voice_volume):.3f},apad=whole_dur={total_dur:.3f},atrim=0:{total_dur:.3f}"
+    )
+    bed_labels: list[str] = []
     if bgm_i is not None:
-        fc.append(f"[{bgm_i}:a]volume={float(theme.bgm_volume):.3f},"
-                  f"afade=t=in:st=0:d=1.0,afade=t=out:st={max(0.0, total_dur - 1.2):.2f}:d=1.2[bgm]")
-        fc.append(f"[{voice_i}:a]volume={float(theme.voice_volume):.3f},apad=whole_dur={total_dur:.3f}[vo]")
-        fc.append(f"[vo][bgm]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,"
-                  f"atrim=0:{total_dur:.3f}[aout]")
+        fc.append(
+            f"[{bgm_i}:a]aformat=sample_rates=44100:channel_layouts=stereo,"
+            f"volume={float(theme.bgm_volume):.3f},"
+            f"afade=t=in:st=0:d=0.8,afade=t=out:st={max(0.0, total_dur - 1.0):.2f}:d=1.0,"
+            f"atrim=0:{total_dur:.3f}[bgm]"
+        )
+        bed_labels.append("bgm")
+    if amb_i is not None:
+        fc.append(
+            f"[{amb_i}:a]aformat=sample_rates=44100:channel_layouts=stereo,"
+            f"volume=0.14,apad=whole_dur={total_dur:.3f},atrim=0:{total_dur:.3f}[amb]"
+        )
+        bed_labels.append("amb")
+
+    if bed_labels:
+        if len(bed_labels) == 2:
+            fc.append("[bgm][amb]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[bed_raw]")
+            bed_src = "bed_raw"
+        else:
+            bed_src = bed_labels[0]
+        fc.append(f"{vo_chain},aformat=sample_rates=44100:channel_layouts=stereo,asplit=2[vo_mix][vo_sc]")
+        fc.append(f"[{bed_src}][vo_sc]sidechaincompress=threshold=0.03:ratio=4:attack=20:release=250[bed_duck]")
+        fc.append(
+            f"[vo_mix][bed_duck]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0,"
+            f"loudnorm=I=-16:TP=-1.5:LRA=9,atrim=0:{total_dur:.3f}[aout]"
+        )
     else:
-        fc.append(f"[{voice_i}:a]volume={float(theme.voice_volume):.3f},"
-                  f"apad=whole_dur={total_dur:.3f},atrim=0:{total_dur:.3f}[aout]")
+        fc.append(f"{vo_chain},loudnorm=I=-16:TP=-1.5:LRA=9,atrim=0:{total_dur:.3f}[aout]")
 
     crf = {"fast": 26, "standard": 21, "high": 17}.get(quality, 21)
     preset = {"fast": "veryfast", "standard": "veryfast", "high": "medium"}.get(quality, "veryfast")

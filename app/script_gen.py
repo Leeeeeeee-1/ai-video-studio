@@ -5,8 +5,11 @@ import re
 
 
 
-def split_sentences(script: str) -> list[str]:
-    """把文案拆成句子（保留标点），一行一句或多句自动拆。"""
+def split_sentences(script: str, max_chars: int = 0) -> list[str]:
+    """把文案拆成句子（保留标点），一行一句或多句自动拆。
+
+    当 max_chars > 0 时，过长句子会按逗号/分号进一步拆分为 2.5~3.5 秒的紧凑镜头，避免单镜头停留过久。
+    """
     parts: list[str] = []
     for line in script.replace("\r", "\n").split("\n"):
         line = line.strip()
@@ -16,39 +19,62 @@ def split_sentences(script: str) -> list[str]:
         segs = re.findall(r"[^。！？!?…]+[。！？!?…]*", line)
         for s in segs:
             s = s.strip()
-            if s:
+            if not s:
+                continue
+            if max_chars > 0 and len(s) > max_chars:
+                clauses = [c.strip() for c in re.findall(r"[^，、；,;]+[，、；,;]*", s) if c.strip()]
+                buf = ""
+                for cl in clauses:
+                    if buf and len(buf) + len(cl) > max_chars:
+                        parts.append(buf)
+                        buf = cl
+                    else:
+                        buf += cl
+                if buf:
+                    parts.append(buf)
+            else:
                 parts.append(s)
     return parts
 
 
 def local_generate(topic: str, audience: str = "", tone: str = "专业、自然、有感染力",
-                   duration: int = 30, extra: str = "") -> str:
-    """本地规则引擎：基于主题模板生成口播脚本。无需联网/密钥。"""
+                   duration: int = 30, extra: str = "", scene: str = "") -> str:
+    """本地规则引擎：基于场景蒸馏模板或通用主题模板生成口播脚本。无需联网/密钥。"""
+    from .presets import get_preset
+
     t = (topic or "视频创作").strip()
     aud = (audience or "观众").strip()
     sec = max(10, int(duration or 30))
-    # 按 4~5 字/秒估算句数
-    sentence_count = max(4, min(12, round(sec / 4.2)))
+    preset = get_preset(scene)
 
-    hooks = [
-        f"你有没有想过，{t}其实比想象中简单得多？",
-        f"今天用{sec}秒，带你彻底看懂{t}。",
-        f"关于{t}，大部分人都忽略了一个关键点。",
-        f"如果你正在关注{t}，这条视频一定要看完。",
-    ]
-    bodies = [
-        f"第一，{t}的核心在于把复杂的事情拆成清晰的步骤。",
-        "第二，选对方法和工具，能让你事半功倍，避免走弯路。",
-        "第三，持续优化细节，把每个环节做到位，效果自然显现。",
-        "第四，结合真实场景去实践，知识才会真正变成你的能力。",
-        "在实际应用中，我们建议先明确目标，再逐步推进，最后复盘迭代。",
-        f"对{aud}来说，最重要的是先行动起来，在过程中不断调整。",
-    ]
-    closings = [
-        f"如果你觉得有用，记得点赞收藏，关注我，下期继续分享更多关于{t}的干货。",
-        "以上就是今天的分享，欢迎在评论区聊聊你的想法，我们下期见。",
-        f"关注我，带你用更简单的方式掌握{t}。",
-    ]
+    if preset and preset.local_hooks and preset.local_bodies and preset.local_closings:
+        avg_shot = sum(preset.shot_sec_range) / 2.0
+        sentence_count = max(4, min(14, round(sec / max(1.8, avg_shot))))
+        hooks = [h.format(t=t, aud=aud, sec=sec) for h in preset.local_hooks]
+        bodies = [b.format(t=t, aud=aud, sec=sec) for b in preset.local_bodies]
+        closings = [c.format(t=t, aud=aud, sec=sec) for c in preset.local_closings]
+    else:
+        # 按 4~5 字/秒估算句数
+        sentence_count = max(4, min(12, round(sec / 4.2)))
+        hooks = [
+            f"你有没有想过，{t}其实比想象中简单得多？",
+            f"今天用{sec}秒，带你彻底看懂{t}。",
+            f"关于{t}，大部分人都忽略了一个关键点。",
+            f"如果你正在关注{t}，这条视频一定要看完。",
+        ]
+        bodies = [
+            f"第一，{t}的核心在于把复杂的事情拆成清晰的步骤。",
+            "第二，选对方法和工具，能让你事半功倍，避免走弯路。",
+            "第三，持续优化细节，把每个环节做到位，效果自然显现。",
+            "第四，结合真实场景去实践，知识才会真正变成你的能力。",
+            "在实际应用中，我们建议先明确目标，再逐步推进，最后复盘迭代。",
+            f"对{aud}来说，最重要的是先行动起来，在过程中不断调整。",
+        ]
+        closings = [
+            f"如果你觉得有用，记得点赞收藏，关注我，下期继续分享更多关于{t}的干货。",
+            "以上就是今天的分享，欢迎在评论区聊聊你的想法，我们下期见。",
+            f"关注我，带你用更简单的方式掌握{t}。",
+        ]
 
     lines = [hooks[sentence_count % len(hooks)]]
     body_n = max(1, sentence_count - 2)
@@ -58,23 +84,31 @@ def local_generate(topic: str, audience: str = "", tone: str = "专业、自然�
     lines.append(closings[sentence_count % len(closings)])
     if extra.strip():
         lines.insert(1, extra.strip())
-    if tone and "轻松" in tone:
+    if not preset and tone and "轻松" in tone:
         lines[0] = f"嘿，今天聊聊{t}，真的没你想的那么难！"
     return "\n".join(lines)
 
 
 def llm_generate(topic: str, audience: str = "", tone: str = "专业、自然、有感染力",
-                 duration: int = 30, extra: str = "", override: dict | None = None) -> str | None:
+                 duration: int = 30, extra: str = "", override: dict | None = None,
+                 scene: str = "") -> str | None:
     """通过统一 LLM 接入层（多厂商/本地 Ollama）生成口播文案；未配置返回 None。"""
     from . import providers
+    from .presets import get_preset
     if not providers.is_llm_ready(override):
         return None
+    preset = get_preset(scene)
+    scene_block = (
+        f"\n{preset.director_rules}\n每行严格控制在 {preset.max_chars} 字以内，确保镜头切换节奏紧凑。\n"
+        if preset else ""
+    )
     prompt = (
         f"请为以下主题写一段短视频口播文案：\n"
         f"主题：{topic}\n目标受众：{audience or '大众'}\n风格：{tone}\n"
         f"目标时长：约{duration}秒（中文语速约每秒4~5字，约{duration * 4}字）\n"
         + (f"补充要求：{extra}\n" if extra else "")
-        + "要求：每句独立成行，句子简短口语化，有开场钩子、核心内容、结尾互动引导，不要序号、标题和任何标记。"
+        + scene_block
+        + "要求：每句独立成行，句子简短口语化，前1.3秒直接出强钩子，有核心内容与结尾互动引导，不要序号、标题和任何标记。"
     )
     try:
         text = providers.chat(
@@ -144,16 +178,17 @@ def llm_rewrite_property(info: dict, base_lines: list[str], override: dict | Non
 
 
 def generate_script(topic: str, audience: str = "", tone: str = "专业、自然、有感染力",
-                    duration: int = 30, extra: str = "", source: str = "auto") -> tuple[str, str]:
+                    duration: int = 30, extra: str = "", source: str = "auto",
+                    scene: str = "") -> tuple[str, str]:
     """返回 (文案, 来源 local|llm)。"""
     if source in ("auto", "llm"):
-        t = llm_generate(topic, audience, tone, duration, extra)
+        t = llm_generate(topic, audience, tone, duration, extra, scene=scene)
         if t:
             return t, "llm"
         if source == "llm":
             # 显式要求 llm 但不可用 → 回退本地并标注
-            return local_generate(topic, audience, tone, duration, extra), "local(fallback)"
-    return local_generate(topic, audience, tone, duration, extra), "local"
+            return local_generate(topic, audience, tone, duration, extra, scene=scene), "local(fallback)"
+    return local_generate(topic, audience, tone, duration, extra, scene=scene), "local"
 
 
 def estimate_duration(text: str) -> float:

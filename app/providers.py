@@ -7,9 +7,6 @@ from __future__ import annotations
 
 import json
 import re
-import time
-import urllib.error
-import urllib.request
 
 from .config import load_settings
 
@@ -187,41 +184,19 @@ def chat(messages: list[dict], *, override: dict | None = None, temperature: flo
     url = _endpoint(cfg["base_url"])
     if not url.startswith(("http://", "https://")):
         raise RuntimeError("大模型 Base URL 必须以 http:// 或 https:// 开头")
-    opener = urllib.request.OpenerDirector()
-    for h in (
-        urllib.request.UnknownHandler(),
-        urllib.request.HTTPHandler(),
-        urllib.request.HTTPSHandler(),
-        urllib.request.HTTPErrorProcessor(),
-        urllib.request.HTTPDefaultErrorHandler(),
-    ):
-        opener.add_handler(h)
-    last_err = ""
-    for attempt in range(3):
-        try:
-            req = urllib.request.Request(
-                url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
-            with opener.open(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            msg = data["choices"][0]["message"]
-            content = msg.get("content") or ""
-            if isinstance(content, list):  # 某些兼容层返回分段
-                content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
-            return content.strip()
-        except urllib.error.HTTPError as e:
-            body = ""
-            try:
-                body = e.read().decode("utf-8", "ignore")[:400]
-            except Exception:
-                pass
-            last_err = f"HTTP {e.code}: {body}"
-            if e.code in (400, 401, 403, 404):
-                break
-            time.sleep(1.2 * (attempt + 1))
-        except Exception as e:
-            last_err = str(e)
-            time.sleep(1.2 * (attempt + 1))
-    raise RuntimeError(f"大模型调用失败：{last_err}")
+    from . import cancel, http_utils
+    try:
+        raw = http_utils.post_json(url, payload, headers, timeout=timeout, attempts=3)
+        data = json.loads(raw.decode("utf-8"))
+        msg = data["choices"][0]["message"]
+        content = msg.get("content") or ""
+        if isinstance(content, list):  # 某些兼容层返回分段
+            content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+        return content.strip()
+    except cancel.Cancelled:
+        raise
+    except Exception as e:
+        raise RuntimeError(f"大模型调用失败：{e}") from e
 
 
 def strip_markdown(text: str) -> str:

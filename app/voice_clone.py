@@ -15,7 +15,6 @@ import json
 import mimetypes
 import threading
 import time
-import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
@@ -73,28 +72,11 @@ def _multipart(fields: dict[str, str], files: list[tuple[str, Path]]) -> tuple[b
 
 def _post_multipart(url: str, fields: dict[str, str], files: list[tuple[str, Path]],
                     headers: dict, timeout: int = 180) -> dict:
+    from . import http_utils
     body, ctype = _multipart(fields, files)
     req = urllib.request.Request(url, data=body, method="POST",
                                  headers={"Content-Type": ctype, "User-Agent": "video-studio/1.0", **headers})
-    opener = urllib.request.OpenerDirector()
-    for h in (
-        urllib.request.UnknownHandler(),
-        urllib.request.HTTPHandler(),
-        urllib.request.HTTPSHandler(),
-        urllib.request.HTTPErrorProcessor(),
-        urllib.request.HTTPDefaultErrorHandler(),
-    ):
-        opener.add_handler(h)
-    try:
-        with opener.open(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", "ignore")
-    except urllib.error.HTTPError as e:
-        err_body = ""
-        try:
-            err_body = e.read().decode("utf-8", "ignore")[:300]
-        except Exception:
-            pass
-        raise RuntimeError(f"HTTP {e.code}: {err_body or e.reason}") from e
+    raw = http_utils.open_with_retry(req, timeout=timeout, attempts=1).decode("utf-8", "ignore")
     try:
         return json.loads(raw)
     except Exception:

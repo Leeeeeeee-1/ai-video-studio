@@ -120,9 +120,19 @@ def pick_segment_start(asset, need_dur: float, used_ranges: list[tuple[float, fl
                     candidate = ue
             if candidate + need_dur <= asset.duration:
                 return round(candidate, 2), "高光片段(顺延)"
-    # 兜底：从 5% 位置开始，避开片头黑场
-    start = min(max(0.0, asset.duration * 0.05), max(0.0, asset.duration - need_dur - 0.1))
-    return round(start, 2), "默认入点"
+    # 兜底：避开已用区间与片头黑场，避免同一长视频连续镜头重复播放同一画面
+    base_start = min(max(0.0, asset.duration * 0.05), max(0.0, asset.duration - need_dur - 0.1))
+    candidate = base_start
+    if used_ranges:
+        for us, ue in sorted(used_ranges):
+            if candidate < ue + 0.5 and candidate + need_dur > us:
+                candidate = ue + 0.5
+        if candidate + need_dur > asset.duration:
+            # 若后半段空间不足，在总时长内按已用次数均匀错开起点
+            span = max(0.0, asset.duration - need_dur)
+            candidate = (span * ((len(used_ranges) % 4) + 1) / 5.0) if span > 0 else 0.0
+    candidate = max(0.0, min(candidate, max(0.0, asset.duration - need_dur)))
+    return round(candidate, 2), ("顺延入点" if used_ranges else "默认入点")
 
 
 def match_segments(segments: list[dict], assets: list) -> list[dict]:

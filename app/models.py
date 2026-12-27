@@ -111,6 +111,7 @@ class GenerateScriptRequest(BaseModel):
     duration: int = 30
     extra: str = ""
     source: str = "auto"   # auto | local | llm
+    scene: str = ""        # realestate | social | tech | vlog | ""
 
 
 class UpdateProjectRequest(BaseModel):

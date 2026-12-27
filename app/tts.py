@@ -7,7 +7,6 @@ import json
 import re
 import subprocess
 import time
-import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -90,8 +89,11 @@ def _edge_synth_with_retry(text: str, voice: str, rate: str, out_mp3: Path,
     """edge-tts 网络调用：带单句超时与重试（网络抖动时不至于整句失败回退系统语音）。"""
     last: Exception | None = None
     for i in range(attempts):
+        cancel.check()
         try:
             return asyncio.run(asyncio.wait_for(_edge_synth(text, voice, rate, out_mp3), timeout))
+        except cancel.Cancelled:
+            raise
         except Exception as e:  # 超时/网络错误/空响应
             last = e
             try:
@@ -107,6 +109,9 @@ def _edge_synth_with_retry(text: str, voice: str, rate: str, out_mp3: Path,
 
 def _say_synth(text: str, out_aiff: Path, rate: int = 180, voice: str = "Tingting") -> None:
     """macOS say 兜底合成。"""
+    import shutil
+    if not shutil.which("say"):
+        raise RuntimeError("当前系统不支持 macOS say 命令（请使用 edge-tts 或配置云端 TTS）")
     r = subprocess.run(["say", "-v", voice, "-r", str(rate), "-o", str(out_aiff), text],
                        capture_output=True, text=True, timeout=300)
     if r.returncode != 0:
@@ -115,52 +120,15 @@ def _say_synth(text: str, out_aiff: Path, rate: int = 180, voice: str = "Tingtin
 
 # ----------------------------- 多厂商 TTS（借鉴 MoneyPrinterTurbo 的 provider 方案） -----------------------------
 
-def _build_tts_opener() -> urllib.request.OpenerDirector:
-    opener = urllib.request.OpenerDirector()
-    for h in (
-        urllib.request.UnknownHandler(),
-        urllib.request.HTTPHandler(),
-        urllib.request.HTTPSHandler(),
-        urllib.request.HTTPErrorProcessor(),
-        urllib.request.HTTPDefaultErrorHandler(),
-    ):
-        opener.add_handler(h)
-    return opener
-
-
-_TTS_OPENER = _build_tts_opener()
-
-
 def _open_http(req: urllib.request.Request, timeout: int = 120, attempts: int = 3) -> bytes:
     """带瞬时错误（429/5xx/网络抖动）自动重试与取消检查的 HTTP 请求。"""
-    last_err: Exception | None = None
-    for i in range(attempts):
-        cancel.check()
-        try:
-            with _TTS_OPENER.open(req, timeout=timeout) as resp:
-                return resp.read()
-        except urllib.error.HTTPError as e:
-            body = ""
-            try:
-                body = e.read().decode("utf-8", "ignore")[:300]
-            except Exception:
-                pass
-            last_err = RuntimeError(f"HTTP {e.code}: {body or e.reason}")
-            # 4xx（除 429 限流外）多为鉴权/参数错误，不重试
-            if 400 <= e.code < 500 and e.code != 429:
-                raise last_err from e
-        except Exception as e:
-            last_err = e
-        if i + 1 < attempts:
-            cancel.check()
-            time.sleep(1.2 * (i + 1))
-    raise RuntimeError(f"TTS 请求重试 {attempts} 次失败: {last_err}") from last_err
+    from . import http_utils
+    return http_utils.open_with_retry(req, timeout=timeout, attempts=attempts)
 
 
 def _http_post(url: str, payload: dict, headers: dict, timeout: int = 120) -> bytes:
-    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
-                                 headers={"Content-Type": "application/json", **headers}, method="POST")
-    return _open_http(req, timeout=timeout)
+    from . import http_utils
+    return http_utils.post_json(url, payload, headers, timeout=timeout, attempts=3)
 
 
 def _azure_tts(text: str, out_mp3: Path, rate: str, cfg: dict) -> None:
@@ -508,7 +476,7 @@ def _normalize_chunks(chunks: list[dict], duration: float) -> list[dict]:
     out: list[dict] = []
     prev_end = 0.0
     for c in chunks:
-        text = (c.get("text") or "").strip()
+        text = (c.get("text") or "").strip().strip("，。、；,;")
         if not text:
             continue
         start = max(prev_end, min(float(c.get("start", prev_end)), duration))
@@ -521,30 +489,52 @@ def _normalize_chunks(chunks: list[dict], duration: float) -> list[dict]:
         prev_end = end
     if out:
         out[-1]["end"] = round(duration, 3)
-    return out
+    # 合并过短碎片（如“有时候”），让字幕节奏更自然连贯
+    merged: list[dict] = []
+    i = 0
+    while i < len(out):
+        cur = dict(out[i])
+        if (
+            len(cur["text"]) < 6
+            and i + 1 < len(out)
+            and len(cur["text"]) + len(out[i + 1]["text"]) <= 15
+        ):
+            nxt = out[i + 1]
+            cur["text"] = cur["text"] + " " + nxt["text"]
+            cur["end"] = nxt["end"]
+            i += 2
+        else:
+            i += 1
+        merged.append(cur)
+    return merged
 
 
 def audio_envelope(wav_path: Path, step: float = 0.04) -> list[float]:
     """提取音频 RMS 包络（0~1），用于数字人口型同步。"""
-    import array
-    import math
+    import numpy as np
     from .ffmpeg_utils import run_bytes
     sr = 22050
     rc, stdout, _ = run_bytes([FF, "-hide_banner", "-loglevel", "error", "-i", str(wav_path),
                                "-ac", "1", "-ar", str(sr), "-f", "s16le", "-"], timeout=300)
     if rc != 0 or not stdout:
         return []
-    samples = array.array("h")
-    samples.frombytes(stdout[: len(stdout) // 2 * 2])
+    usable = len(stdout) // 2 * 2
+    if usable == 0:
+        return []
+    samples = np.frombuffer(stdout[:usable], dtype=np.int16).astype(np.float32)
     n = max(1, int(sr * step))
-    out = []
-    for i in range(0, len(samples), n):
-        chunk = samples[i:i + n]
-        if not chunk:
-            break
-        rms = math.sqrt(sum(x * x for x in chunk) / len(chunk))
-        out.append(rms / 32768.0)
-    mx = max(out) if out else 0.0
+    full_chunks = len(samples) // n
+    out_arr_parts: list[np.ndarray] = []
+    if full_chunks > 0:
+        blocks = samples[: full_chunks * n].reshape(full_chunks, n)
+        out_arr_parts.append(np.sqrt(np.mean(blocks * blocks, axis=1)) / 32768.0)
+    rem = samples[full_chunks * n:]
+    if len(rem) > 0:
+        out_arr_parts.append(np.array([float(np.sqrt(np.mean(rem * rem))) / 32768.0], dtype=np.float32))
+    if not out_arr_parts:
+        return []
+    out_arr = np.concatenate(out_arr_parts) if len(out_arr_parts) > 1 else out_arr_parts[0]
+    mx = float(np.max(out_arr)) if len(out_arr) > 0 else 0.0
     if mx > 0:
-        out = [min(1.0, (v / mx) ** 0.65) for v in out]
-    return out
+        out_arr = np.minimum(1.0, (out_arr / mx) ** 0.65)
+    return out_arr.tolist()

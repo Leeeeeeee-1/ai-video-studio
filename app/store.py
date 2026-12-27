@@ -124,8 +124,12 @@ def create_project(name: str = "未命名项目") -> Project:
 
 
 def list_projects() -> list[dict]:
+    if not PROJECTS_DIR.exists():
+        return []
     out = []
-    for d in sorted(PROJECTS_DIR.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
+    for d in PROJECTS_DIR.iterdir():
+        if not d.is_dir():
+            continue
         f = d / "project.json"
         if not f.exists():
             continue
@@ -141,17 +145,21 @@ def list_projects() -> list[dict]:
             })
         except Exception:
             continue
+    out.sort(key=lambda x: float(x.get("updated_at") or 0), reverse=True)
     return out
 
 
 def delete_project(pid: str) -> None:
     validate_pid(pid)
     d = PROJECTS_DIR / pid
-    if d.exists():
-        shutil.rmtree(d)
+    lock = _project_lock(pid)
+    with lock:
+        if d.exists():
+            shutil.rmtree(d)
     # 释放该项目的锁对象，避免字典长期增长
     with _SAVE_LOCKS_GUARD:
-        _SAVE_LOCKS.pop(pid, None)
+        if _SAVE_LOCKS.get(pid) is lock:
+            _SAVE_LOCKS.pop(pid, None)
 
 
 def guess_kind(filename: str) -> str | None:
@@ -193,20 +201,24 @@ def probe_and_import(pid: str, src: Path, name: str) -> Asset:
     aid = new_id("a")
     ext = Path(name).suffix.lower() or src.suffix.lower() or ".mp4"
     dst = asset_dir(pid) / f"{aid}{ext}"
-    shutil.copyfile(src, dst)
+    try:
+        shutil.copyfile(src, dst)
 
-    # HEIC/HEIF（iPhone 照片）：尽量转成 JPG，否则后续无法解码
-    if ext in (".heic", ".heif"):
-        converted = dst.with_suffix(".jpg")
-        if _convert_heic(dst, converted):
-            try:
-                dst.unlink()
-            except Exception:
-                pass
-            dst = converted
-            ext = ".jpg"
+        # HEIC/HEIF（iPhone 照片）：尽量转成 JPG，否则后续无法解码
+        if ext in (".heic", ".heif"):
+            converted = dst.with_suffix(".jpg")
+            if _convert_heic(dst, converted):
+                try:
+                    dst.unlink()
+                except Exception:
+                    pass
+                dst = converted
+                ext = ".jpg"
 
-    info = probe_media(dst)
+        info = probe_media(dst)
+    except Exception:
+        dst.unlink(missing_ok=True)
+        raise
     a = Asset(
         id=aid,
         name=Path(name).stem,

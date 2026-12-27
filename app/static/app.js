@@ -1,4 +1,4 @@
-/* AI 视频生成器 —— 传图片/视频 → 传文字或 AI 生成 → 克隆语音直接出片（原生 JS，无依赖） */
+/* AI 视频生成器 —— 2 步极简工作台：素材/风格/录音克隆/零输入自动编排 → 调整确认一键出片 */
 (() => {
   "use strict";
   const $ = (s, r = document) => r.querySelector(s);
@@ -6,11 +6,42 @@
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
   const state = {
-    project: null, voices: [], cloneProviders: [], jobTimer: null,
-    orientation: "horizontal", scriptMode: "text", scriptSource: "user",
-    settings: null, providers: [], stockItems: [],
-    step: 1, scriptLines: [], dragId: null, jobId: null,
+    project: null,
+    themes: [],
+    themeId: "tech_dark",
+    scene: "",
+    presets: {},
+    templates: [],
+    activeTemplateId: "",
+    showAllTemplates: false,
+    avatars: [],
+    avatarId: "",
+    refBlueprint: null,
+    voices: [],
+    cloneProviders: [],
+    settings: null,
+    providers: [],
+    stockItems: [],
+    step: 1,
+    orientation: "horizontal",
+    scriptSource: "user",
+    scriptLines: [],
+    dragId: null,
+    jobId: null,
+    jobTimer: null,
+    previewAudio: null,
+    cloneAudioFile: null,
+    cloneAudioUrl: null,
   };
+
+  function playPreviewAudio(url) {
+    if (state.previewAudio) {
+      try { state.previewAudio.pause(); state.previewAudio.currentTime = 0; } catch (e) {}
+    }
+    const audio = new Audio(url);
+    state.previewAudio = audio;
+    audio.play().catch(() => {});
+  }
 
   async function api(method, url, body, isForm = false) {
     const opt = { method, headers: {} };
@@ -34,23 +65,75 @@
     clearTimeout(toast._t); toast._t = setTimeout(() => el.classList.add("hidden"), ms);
   }
 
-  // ---------------- 步骤切换 ----------------
+  function estLineSec(text) {
+    const n = String(text || "").replace(/\s+/g, "").length;
+    if (!n) return 0;
+    return Math.max(1.8, Math.round((n * 0.25 + 0.35) * 10) / 10);
+  }
+
+  // ---------------- 步骤切换（2 步极简） ----------------
   function goStep(n) {
-    state.step = Math.max(1, Math.min(4, n));
+    state.step = Math.max(1, Math.min(2, n));
     $$(".wizard-step").forEach((s) => s.classList.toggle("hidden", s.id !== `wz-${state.step}`));
     $$(".step-chip").forEach((c) => {
       const s = Number(c.dataset.step);
       c.classList.toggle("active", s === state.step);
       c.classList.toggle("done", s < state.step);
     });
+    if (state.step === 2) updateReviewSummary();
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
-  function setScriptMode(mode) {
-    state.scriptMode = mode === "ai" ? "ai" : "text";
-    $$("#scriptModeToggle button").forEach((b) => b.classList.toggle("active", b.dataset.mode === state.scriptMode));
-    $("#modeTextBox").classList.toggle("hidden", state.scriptMode !== "text");
-    $("#modeAiBox").classList.toggle("hidden", state.scriptMode !== "ai");
+  // ---------------- 风格预设卡片墙 ----------------
+  async function loadThemes() {
+    const r = await api("GET", "/api/themes");
+    state.themes = r.themes || [];
+    renderStyleGrid();
+  }
+
+  function renderStyleGrid() {
+    const grid = $("#styleGrid");
+    if (!grid || !state.themes.length) return;
+    grid.innerHTML = state.themes.map((t) => {
+      const active = t.id === state.themeId;
+      return `<button type="button" class="style-card ${active ? "active" : ""}" data-theme="${esc(t.id)}">
+        <div class="style-swatch" style="background:linear-gradient(135deg, ${esc(t.bg)}, ${esc(t.accent)}55)">
+          <span class="style-swatch-bar" style="background:${esc(t.accent)}"></span>
+          <span class="style-aspect">${esc(t.aspect || "16:9")}</span>
+        </div>
+        <div class="style-name">${esc(t.name)}</div>
+        <div class="style-desc" title="${esc(t.desc || "")}">${esc(t.desc || "")}</div>
+      </button>`;
+    }).join("");
+
+    const revSel = $("#reviewThemeSel");
+    if (revSel) {
+      revSel.innerHTML = state.themes.map((t) =>
+        `<option value="${esc(t.id)}">${esc(t.name)}（${esc(t.aspect || "16:9")}）</option>`
+      ).join("");
+      revSel.value = state.themeId;
+    }
+    updateStyleBadge();
+  }
+
+  function updateStyleBadge() {
+    const t = state.themes.find((x) => x.id === state.themeId) || state.themes[0];
+    if (!t) return;
+    state.orientation = (t.aspect === "9:16" || t.width < t.height) ? "vertical" : "horizontal";
+    const badge = $("#selectedStyleBadge");
+    if (badge) badge.textContent = `${t.name} · ${t.aspect || "16:9"}`;
+    $$("#styleGrid .style-card").forEach((c) => c.classList.toggle("active", c.dataset.theme === t.id));
+    const revSel = $("#reviewThemeSel");
+    if (revSel && revSel.value !== t.id) revSel.value = t.id;
+  }
+
+  function selectTheme(tid, persist = true) {
+    if (!state.themes.some((t) => t.id === tid)) return;
+    state.themeId = tid;
+    updateStyleBadge();
+    if (persist && state.project?.id) {
+      api("PATCH", `/api/projects/${state.project.id}`, { theme_id: tid }).catch(() => {});
+    }
   }
 
   // ---------------- 项目 ----------------
@@ -65,13 +148,15 @@
   }
 
   async function openProject(pid) {
-    clearInterval(state.jobTimer);
+    clearTimeout(draftTimer);
+    draftTimer = null;
+    clearTimeout(state.jobTimer);
     state.jobTimer = null;
     state.jobId = null;
     $("#btnCancelJob").classList.add("hidden");
     $("#progressBox").classList.add("hidden");
     const genBtn = $("#btnGenerate");
-    if (genBtn) { genBtn.disabled = false; genBtn.textContent = "🎬 立即生成视频"; }
+    if (genBtn) { genBtn.disabled = false; genBtn.textContent = "✅ 确认方案，立即生成视频"; }
 
     state.project = await api("GET", `/api/projects/${pid}`);
     sessionStorage.setItem("pid", pid);
@@ -84,9 +169,17 @@
     $("#fSubtitle").value = (p.theme || {}).intro_sub || (p.theme || {}).watermark || "";
     state.scriptSource = p.ai_script_source || "user";
 
-    const isVertical = rt.aspect === "9:16" || rt.width < rt.height;
-    state.orientation = isVertical ? "vertical" : "horizontal";
-    $$("#orientationToggle button").forEach((b) => b.classList.toggle("active", b.dataset.value === state.orientation));
+    state.themeId = (p.theme_id && state.themes.some((t) => t.id === p.theme_id))
+      ? p.theme_id
+      : (state.themes[0]?.id || "tech_dark");
+    updateStyleBadge();
+
+    state.scene = (p.settings || {}).scene || "";
+    state.activeTemplateId = "";
+    state.showAllTemplates = false;
+    $$("#scenePresets .preset-chip").forEach((b) => b.classList.toggle("active", b.dataset.preset === state.scene));
+    renderSceneHint();
+    renderScriptTemplates();
 
     // 若项目未指定自定义音色且存在克隆音色，优先选中第一个克隆音色
     const cloned = state.voices.filter((v) => v.cloned);
@@ -96,11 +189,21 @@
       : (savedVoice || "zh-CN-XiaoxiaoNeural");
     if (state.voices.some((v) => v.id === defaultVoice)) {
       $("#fVoice").value = defaultVoice;
+      syncReviewVoice();
     }
-    const rateSel = $("#fVoiceRate");
-    if (rateSel) rateSel.value = p.voice_rate || "+0%";
+    setSelectIfValid($("#fVoiceRate"), p.voice_rate || "+0%", "+0%");
     $("#fAvatar").checked = (p.avatar || {}).enabled === true;
-    $("#fIntroOutro").checked = rt.intro !== false;
+    if ($("#fAvatarFullscreen")) $("#fAvatarFullscreen").checked = (p.avatar || {}).fullscreen === true;
+    state.avatarId = (p.avatar || {}).avatar_id || "";
+    state.refBlueprint = (p.settings || {}).reference || null;
+    renderAvatars3d();
+    renderRefBlueprint();
+    $("#fIntroOutro").checked = (p.theme || {}).intro === true;
+    const transSel = $("#fTransition");
+    if (transSel && (p.theme || {}).transition) {
+      const tv = p.theme.transition;
+      if ([...transSel.options].some((o) => o.value === tv)) transSel.value = tv;
+    }
 
     const byId = Object.fromEntries((p.assets || []).map((a) => [a.id, a]));
     state.scriptLines = (p.segments || [])
@@ -110,7 +213,7 @@
         return {
           asset_id: s.asset_id, asset_start: Number(s.asset_start || 0),
           text: s.text, title: s.title || "",
-          effect: s.effect || "kenburns", transition: s.transition || "fade",
+          effect: s.effect || "kenburns", transition: s.transition || "natural",
           reason: s.match_reason || "",
           asset_name: a.name || "", kind: a.kind || "image",
           thumb_url: a.thumb_url || null,
@@ -119,9 +222,21 @@
     renderScriptLines();
     renderAssets();
     renderResult();
+    renderClonedPills();
+    renderBgmOptions();
+
+    // 若刷新页面时该项目仍有运行中的渲染任务，自动恢复到步骤 2 进度轮询
+    if (p.active_job_id) {
+      goStep(2);
+      state.jobId = p.active_job_id;
+      if (genBtn) { genBtn.disabled = true; genBtn.textContent = "正在生成中…"; }
+      $("#progressBox").classList.remove("hidden");
+      $("#btnCancelJob").classList.remove("hidden");
+      pollJob(pid, p.active_job_id, 1, $("#fQuality")?.value || "standard");
+    }
   }
 
-  // ---------------- 素材（排序） ----------------
+  // ---------------- 素材（上传与拖拽排序） ----------------
   function visualAssets() {
     return (state.project?.assets || []).filter((a) => a.kind === "image" || a.kind === "video");
   }
@@ -151,7 +266,6 @@
     const pid = state.project?.id;
     const ids = $$("#assetGrid .asset-card").map((c) => c.dataset.id);
     if (!pid || !ids.length) return;
-    // 同步更新本地内存中的素材顺序
     const byId = Object.fromEntries((state.project.assets || []).map((a) => [a.id, a]));
     const ordered = ids.map((id) => byId[id]).filter(Boolean);
     const rest = (state.project.assets || []).filter((a) => !ids.includes(a.id));
@@ -160,33 +274,6 @@
       .catch((e) => toast("保存排序失败：" + e.message, "err"));
   }
 
-  // ---------------- 结果 ----------------
-  function renderResult() {
-    const p = state.project;
-    const card = $("#resultCard");
-    if (!p || !p.output) { card.classList.add("hidden"); return; }
-    card.classList.remove("hidden");
-    const v = $("#resultVideo");
-    v.src = `/api/projects/${p.id}/output?v=${p.version || 0}`;
-    const rt = p.theme_resolved || {};
-    const vertical = rt.aspect === "9:16" || rt.width < rt.height;
-    $(".video-wrap").classList.toggle("vertical", vertical);
-    $("#btnDownload").href = `/api/projects/${p.id}/download`;
-    const segs = p.segments || [];
-    const srcTag = (p.ai_script_source || "").startsWith("llm") ? " · AI 文案" : "";
-    $("#resultMeta").textContent = `时长 ${p.output_duration || 0} 秒 · ${segs.length} 个镜头 · ${vertical ? "竖屏 9:16" : "横屏 16:9"}${srcTag}${p.version ? ` · 第 ${p.version} 版` : ""}`;
-    const vl = $("#variantList");
-    const variants = (p.settings || {}).variants || [];
-    if (variants.length) {
-      vl.classList.remove("hidden");
-      vl.innerHTML = variants.map((x) => `<div class="variant-item">
-        <span>版本 ${Number(x.index) + 1}${x.error ? "（失败）" : ""}</span>
-        ${x.error ? `<span class="muted">${esc(x.error)}</span>` : `<a class="btn ghost" href="/api/projects/${p.id}/variants/${esc((x.output || "").split("/").pop())}" download>⬇ 下载</a>`}
-      </div>`).join("");
-    } else { vl.classList.add("hidden"); vl.innerHTML = ""; }
-  }
-
-  // ---------------- 上传素材 ----------------
   async function uploadFiles(fileList) {
     const pid = state.project?.id;
     if (!pid) return;
@@ -233,7 +320,7 @@
     finally { btn.disabled = false; btn.textContent = "🔍 AI 识别画面"; }
   }
 
-  // ---------------- 在线素材 ----------------
+  // ---------------- 在线空镜 ----------------
   async function searchStock() {
     const q = $("#stockQuery").value.trim();
     if (!q) return toast("请输入搜索关键词", "err");
@@ -270,7 +357,7 @@
     } catch (e) { toast(e.message, "err", 5000); }
   }
 
-  // ---------------- 步骤 2：上传文字 / AI 生成 / 试听音色 ----------------
+  // ---------------- 导入文字 / 草稿保存 / 试听音色 ----------------
   async function loadScriptFile(file) {
     if (!file) return;
     if (/\.docx$/i.test(file.name)) {
@@ -281,7 +368,6 @@
         const r = await api("POST", "/api/extract-text", fd, true);
         $("#fScript").value = (r.text || "").trim();
         state.scriptSource = "user";
-        setScriptMode("text");
         toast(`已读取文档：${file.name}`, "ok");
         saveScriptDraft();
       } catch (e) { toast(e.message, "err", 4000); }
@@ -291,7 +377,6 @@
     reader.onload = () => {
       $("#fScript").value = String(reader.result || "").trim();
       state.scriptSource = "user";
-      setScriptMode("text");
       toast(`已读取文字文件：${file.name}`, "ok");
       saveScriptDraft();
     };
@@ -310,104 +395,98 @@
         topic: $("#fTopic").value.trim(),
         voice: $("#fVoice").value,
         voice_rate: $("#fVoiceRate")?.value || "+0%",
+        theme_id: state.themeId,
       }).catch(() => {});
-    }, 700);
+    }, 600);
   }
 
-  async function aiGenerateScriptOnly() {
-    const pid = state.project?.id;
-    if (!pid) return;
-    const topic = $("#fTopic").value.trim();
-    if (!topic) { $("#fTopic").focus(); return toast("请填写视频主题或核心介绍", "err"); }
-    const btn = $("#btnAiGenOnly");
-    btn.disabled = true; btn.textContent = "正在生成文案…";
-    try {
-      const r = await api("POST", `/api/projects/${pid}/script/generate`, {
-        topic,
-        tone: $("#fTone").value.trim() || "专业、自然、有感染力",
-        duration: Number($("#fDuration").value || 30),
-        extra: $("#fExtra").value.trim(),
-        source: "auto",
-      });
-      if (state.project?.id !== pid) return;
-      $("#fScript").value = r.script || "";
-      state.scriptSource = r.source || "local";
-      setScriptMode("text");
-      toast(r.source === "llm" ? "✨ AI 文案已生成，可直接修改" : "已按本地模板生成文案（配置大模型后可由 AI 撰写）", "ok", 3500);
-    } catch (e) { toast(e.message, "err", 5000); }
-    finally { btn.disabled = false; btn.textContent = "✨ 先生成文案预览"; }
-  }
-
-  async function previewSelectedVoice() {
+  async function previewVoiceText(sampleText, btnEl, idleLabel) {
     const pid = state.project?.id;
     if (!pid) return;
     const voice = $("#fVoice").value;
     const rate = $("#fVoiceRate")?.value || "+0%";
-    const firstLine = ($("#fScript").value.trim().split(/[\n。！？!?]/)[0] || "").trim();
-    const sample = firstLine.slice(0, 40) || "你好，欢迎观看本期视频介绍。";
-    const btn = $("#btnPreviewVoice");
-    btn.disabled = true; btn.textContent = "合成中…";
+    const sample = String(sampleText || "").trim().slice(0, 60) || "你好，欢迎观看本期视频介绍。";
+    if (btnEl) { btnEl.disabled = true; btnEl.textContent = "合成中…"; }
     try {
       const r = await api("POST", `/api/projects/${pid}/preview/voice`, { text: sample, voice, rate });
-      new Audio(r.audio_url).play();
+      playPreviewAudio(r.audio_url);
       toast(`正在播放试听（${Number(r.duration || 0).toFixed(1)}s）`, "ok", 2200);
     } catch (e) { toast("试听失败：" + e.message, "err", 5000); }
-    finally { btn.disabled = false; btn.textContent = "▶ 试听"; }
+    finally { if (btnEl) { btnEl.disabled = false; btnEl.textContent = idleLabel; } }
   }
 
-  // ---------------- 步骤 2 → 3：生成分镜预览 ----------------
-  async function previewStoryboard() {
+  // ---------------- 自动编排分镜 & 进入调整确认 ----------------
+  async function previewStoryboard(autoStartGenerate = false) {
     const pid = state.project?.id;
     if (!pid) return;
-    if (!visualAssets().length) { goStep(1); return toast("请先上传图片或视频素材", "err"); }
+    if (!visualAssets().length) return toast("请先上传至少一张图片或视频素材", "err");
 
-    const mode = state.scriptMode;
     const script = $("#fScript").value.trim();
     const topic = $("#fTopic").value.trim();
-    if (mode === "text" && !script) {
-      $("#fScript").focus();
-      return toast("请输入或上传文字介绍，或切换到「AI 自动生成」", "err");
-    }
-    if (mode === "ai" && !topic && !script) {
-      $("#fTopic").focus();
-      return toast("请填写视频主题或核心介绍", "err");
-    }
+    const triggerBtn = autoStartGenerate ? $("#btnAutoBuildDirect") : $("#btnGoReview");
+    const origText = triggerBtn.textContent;
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = autoStartGenerate ? "⚡ 正在自动编排并出片…" : "✨ 正在智能编排分镜…";
 
-    const btn = $("#btnNext2"); btn.disabled = true; btn.textContent = "正在生成分镜…";
     try {
       const r = await api("POST", `/api/projects/${pid}/storyboard-preview`, {
-        mode,
+        mode: script ? "text" : "auto",
         script,
         script_source: state.scriptSource,
         topic,
-        tone: $("#fTone").value.trim() || "专业、自然、有感染力",
-        duration: Number($("#fDuration").value || 30),
-        extra: $("#fExtra").value.trim(),
-        match_mode: $("#fMatchMode").value || "order",
+        scene: state.scene,
+        tone: $("#fTone")?.value.trim() || "专业、自然、有感染力",
+        duration: Number($("#fDuration")?.value || 30),
+        match_mode: $("#fMatchMode")?.value || "ai_director",
       });
       if (state.project?.id !== pid) return;
-      if (r.script) $("#fScript").value = r.script;
-      state.scriptSource = r.script_source || "user";
+      if (r.script && !script) $("#fScript").value = r.script;
+      state.scriptSource = r.script_source || "local";
       state.scriptLines = r.lines || [];
       renderScriptLines();
       const hint = r.directed_by_ai ? "· 已由 AI 导演识别画面并智能编排 ✨"
-        : r.script_source === "llm" ? "· 已由 AI 生成 ✨"
-        : r.script_source === "local" ? "· 本地模板生成"
-        : "· 已按你的文字拆句";
+        : r.script_source === "llm" ? "· 已由 AI 自动生成 ✨"
+        : r.script_source === "local" ? "· 已按素材自动生成方案"
+        : "· 已按你的文字自动拆镜";
       $("#scriptSourceHint").textContent = hint;
-      // 同步刷新素材列表中新识别出的画面描述
       api("GET", `/api/projects/${pid}`).then((p) => {
         if (state.project?.id === pid) { state.project = p; renderAssets(); }
       }).catch(() => {});
-      goStep(3);
+      goStep(2);
+      if (autoStartGenerate) {
+        await generate();
+      }
     } catch (e) { toast(e.message, "err", 5000); }
-    finally { btn.disabled = false; btn.textContent = "下一步：预览分镜 →"; }
+    finally {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = origText;
+    }
+  }
+
+  // ---------------- 步骤 2：调整与确认 ----------------
+  function updateReviewSummary() {
+    const valid = state.scriptLines.filter((x) => (x.text || "").trim());
+    const totalSec = valid.reduce((acc, x) => acc + estLineSec(x.text), 0);
+    const sc = $("#reviewShotCount"), td = $("#reviewTotalDur");
+    if (sc) sc.textContent = `${valid.length} 镜`;
+    if (td) td.textContent = `约 ${Math.round(totalSec)} 秒`;
+    syncReviewVoice();
+    updateStyleBadge();
+  }
+
+  function syncReviewVoice() {
+    const fv = $("#fVoice"), rv = $("#reviewVoiceSel");
+    if (!fv || !rv) return;
+    if (rv.innerHTML !== fv.innerHTML) rv.innerHTML = fv.innerHTML;
+    if (fv.value) rv.value = fv.value;
   }
 
   function renderScriptLines() {
     const box = $("#scriptLines");
+    if (!box) return;
     const assets = visualAssets();
     const effOpts = [["kenburns", "平移"], ["zoom_in", "推进"], ["zoom_out", "拉远"], ["none", "静止"]];
+    const total = state.scriptLines.length;
     box.innerHTML = state.scriptLines.map((ln, i) => {
       const opts = assets.map((a, idx) =>
         `<option value="${esc(a.id)}" ${a.id === ln.asset_id ? "selected" : ""}>${idx + 1}. ${esc(a.name)}</option>`
@@ -415,6 +494,13 @@
       const eopts = effOpts.map(([val, label]) =>
         `<option value="${val}" ${(ln.effect || "kenburns") === val ? "selected" : ""}>运镜：${label}</option>`
       ).join("");
+      const dur = estLineSec(ln.text);
+      const curAsset = assets.find((a) => a.id === ln.asset_id);
+      const isVideo = curAsset && curAsset.kind === "video";
+      const maxStart = isVideo ? Math.max(0, Math.floor((Number(curAsset.duration || 0) - 0.5) * 10) / 10) : 0;
+      const startHtml = isVideo
+        ? `<label class="sl-start-wrap" title="从该视频的第几秒开始切入（总长 ${Number(curAsset.duration || 0).toFixed(1)}s）">入点<input type="number" class="sl-start-input" data-i="${i}" min="0" max="${maxStart}" step="0.5" value="${Number(ln.asset_start || 0).toFixed(1)}">s</label>`
+        : "";
       return `<div class="script-line" data-i="${i}">
         <div class="sl-thumb">
           ${ln.thumb_url ? `<img src="${esc(ln.thumb_url)}" alt="">` : ""}
@@ -422,32 +508,57 @@
         </div>
         <div class="sl-main">
           <div class="sl-head">
-            <select class="sl-asset-sel" data-i="${i}">${opts}</select>
-            <select class="sl-effect-sel" data-i="${i}">${eopts}</select>
-            ${ln.reason ? `<span class="sl-reason">${esc(ln.reason)}</span>` : ""}
+            <div class="sl-head-left">
+              <select class="sl-asset-sel" data-i="${i}">${opts}</select>
+              <select class="sl-effect-sel" data-i="${i}">${eopts}</select>
+              ${startHtml}
+              <input class="sl-title-input" data-i="${i}" value="${esc(ln.title || "")}" placeholder="短标题(可选)">
+              <span class="sl-dur">~${dur.toFixed(1)}s</span>
+              ${ln.reason ? `<span class="sl-reason">${esc(ln.reason)}</span>` : ""}
+            </div>
+            <div class="sl-actions">
+              <button type="button" class="sl-act-btn" data-preview-line="${i}" title="试听本句配音">🔊</button>
+              <button type="button" class="sl-act-btn" data-move-up="${i}" title="上移" ${i === 0 ? "disabled" : ""}>↑</button>
+              <button type="button" class="sl-act-btn" data-move-down="${i}" title="下移" ${i === total - 1 ? "disabled" : ""}>↓</button>
+              <button type="button" class="sl-act-btn del" data-del-line="${i}" title="删除此镜">✕</button>
+            </div>
           </div>
           <textarea class="sl-text" data-i="${i}" rows="2" placeholder="这镜的口播文案（留空则不出镜）">${esc(ln.text || "")}</textarea>
         </div>
       </div>`;
     }).join("");
+    updateReviewSummary();
   }
 
-  // ---------------- 步骤 4：生成视频 ----------------
+  function addNewShot() {
+    const assets = visualAssets();
+    if (!assets.length) return toast("请先上传素材", "err");
+    const a = assets[state.scriptLines.length % assets.length];
+    state.scriptLines.push({
+      asset_id: a.id, asset_start: 0.0, text: "这里补充一句新的口播介绍。",
+      title: "", effect: "kenburns", transition: "natural", reason: "手动新增",
+      asset_name: a.name, kind: a.kind, thumb_url: a.thumb_url || null,
+    });
+    renderScriptLines();
+    const lastTa = $$("#scriptLines .sl-text").pop();
+    if (lastTa) { lastTa.focus(); lastTa.select(); }
+  }
+
+  // ---------------- 生成视频 ----------------
   async function generate() {
     const pid = state.project?.id;
     if (!pid) return;
     if (!visualAssets().length) { goStep(1); return toast("请先上传图片或视频素材", "err"); }
     const lines = $$("#scriptLines .script-line").map((el, i) => ({
       asset_id: ($(".sl-asset-sel", el) || {}).value || state.scriptLines[i]?.asset_id,
-      asset_start: Number(state.scriptLines[i]?.asset_start || 0),
+      asset_start: Number(($(".sl-start-input", el) || {}).value ?? state.scriptLines[i]?.asset_start ?? 0) || 0,
       effect: ($(".sl-effect-sel", el) || {}).value || state.scriptLines[i]?.effect || "kenburns",
       transition: state.scriptLines[i]?.transition || "",
       text: ($(".sl-text", el) || {}).value?.trim() || "",
-      title: state.scriptLines[i]?.title || "",
+      title: ($(".sl-title-input", el) || {}).value?.trim() || "",
     })).filter((x) => x.text && x.asset_id);
     if (!lines.length) {
-      goStep(state.scriptLines.length ? 3 : 2);
-      return toast(state.scriptLines.length ? "至少保留一句口播文案" : "请先在第 2 步输入文字或生成文案", "err");
+      return toast("至少保留一句口播文案", "err");
     }
 
     const btn = $("#btnGenerate");
@@ -460,15 +571,19 @@
       const bgmChoice = $("#fBgm").value;
       const quality = $("#fQuality").value;
       const introOutro = $("#fIntroOutro").checked;
-      const title = $("#fTitle").value.trim() || $("#fTopic").value.trim() || state.project.name || "精彩呈现";
-      const subtitle = $("#fSubtitle").value.trim();
+      const title = $("#fTitle")?.value.trim() || $("#fTopic").value.trim() || state.project.name || "精彩呈现";
+      const subtitle = $("#fSubtitle")?.value.trim() || "";
       const r = await api("POST", `/api/projects/${pid}/auto-build`, {
         script_lines: lines,
         script_source: state.scriptSource,
+        scene: state.scene,
+        theme_id: state.themeId,
         orientation: state.orientation,
         voice: $("#fVoice").value,
         voice_rate: $("#fVoiceRate")?.value || "+0%",
         avatar: $("#fAvatar").checked,
+        avatar_id: state.avatarId,
+        avatar_fullscreen: Boolean($("#fAvatarFullscreen")?.checked),
         intro: introOutro,
         outro: introOutro,
         quality,
@@ -484,35 +599,36 @@
       pollJob(pid, r.job_id, Number($("#fVariants").value || 1), quality);
     } catch (e) {
       if (state.project?.id !== pid) return;
-      btn.disabled = false; btn.textContent = "🎬 立即生成视频";
+      btn.disabled = false; btn.textContent = "✅ 确认方案，立即生成视频";
+      $("#btnCancelJob").classList.add("hidden");
       $("#progressStage").textContent = "生成失败"; $("#progressDetail").textContent = e.message;
       toast(e.message, "err", 5000);
     }
   }
 
   function pollJob(pid, jobId, variants = 1, quality = "standard") {
-    clearInterval(state.jobTimer);
+    clearTimeout(state.jobTimer);
     let remixStarted = false;
-    state.jobTimer = setInterval(async () => {
-      if (state.project?.id !== pid) { clearInterval(state.jobTimer); return; }
+    async function tick() {
+      if (state.project?.id !== pid || state.jobId !== jobId) return;
       try {
         const job = await api("GET", `/api/jobs/${jobId}`);
-        if (state.project?.id !== pid) { clearInterval(state.jobTimer); return; }
+        if (state.project?.id !== pid || state.jobId !== jobId) return;
         const pct = Math.round((job.progress || 0) * 100);
         $("#progressFill").style.width = `${Math.max(1, pct)}%`;
         $("#progressStage").textContent = job.stage || "";
         $("#progressPct").textContent = `${pct}%`;
         $("#progressDetail").textContent = job.detail || "";
         if (job.status === "cancelled") {
-          clearInterval(state.jobTimer);
+          state.jobId = null;
           $("#btnCancelJob").classList.add("hidden");
-          const btn = $("#btnGenerate"); btn.disabled = false; btn.textContent = "🎬 立即生成视频";
+          const btn = $("#btnGenerate"); btn.disabled = false; btn.textContent = "✅ 确认方案，立即生成视频";
           $("#progressStage").textContent = "已取消";
           toast("已取消生成", "", 2500);
           return;
         }
         if (job.status === "done") {
-          clearInterval(state.jobTimer);
+          state.jobId = null;
           $("#btnCancelJob").classList.add("hidden");
           if (variants > 1 && !remixStarted) {
             remixStarted = true;
@@ -526,60 +642,77 @@
             } catch (e) { toast("混剪失败：" + e.message, "err"); }
           }
           finishGenerate(pid);
-        } else if (job.status === "error") {
-          clearInterval(state.jobTimer);
+          return;
+        }
+        if (job.status === "error") {
+          state.jobId = null;
           $("#btnCancelJob").classList.add("hidden");
-          const btn = $("#btnGenerate"); btn.disabled = false; btn.textContent = "🎬 立即生成视频";
+          const btn = $("#btnGenerate"); btn.disabled = false; btn.textContent = "✅ 确认方案，立即生成视频";
           $("#progressStage").textContent = "生成失败";
           $("#progressDetail").textContent = job.error || "";
           toast("生成失败：" + (job.error || "未知错误"), "err", 6000);
+          return;
         }
+        state.jobTimer = setTimeout(tick, 700);
       } catch (e) {
-        clearInterval(state.jobTimer);
+        state.jobId = null;
+        $("#btnCancelJob").classList.add("hidden");
+        const btn = $("#btnGenerate"); btn.disabled = false; btn.textContent = "✅ 确认方案，立即生成视频";
         toast("任务查询失败：" + e.message, "err");
       }
-    }, 700);
+    }
+    state.jobTimer = setTimeout(tick, 700);
   }
 
   function pollRemix(pid, jobId) {
-    clearInterval(state.jobTimer);
-    state.jobTimer = setInterval(async () => {
-      if (state.project?.id !== pid) { clearInterval(state.jobTimer); return; }
+    clearTimeout(state.jobTimer);
+    async function tick() {
+      if (state.project?.id !== pid || state.jobId !== jobId) return;
       try {
         const job = await api("GET", `/api/jobs/${jobId}`);
-        if (state.project?.id !== pid) { clearInterval(state.jobTimer); return; }
+        if (state.project?.id !== pid || state.jobId !== jobId) return;
         const pct = Math.round((job.progress || 0) * 100);
         $("#progressFill").style.width = `${Math.max(1, pct)}%`;
         $("#progressStage").textContent = job.stage || "混剪中";
         $("#progressPct").textContent = `${pct}%`;
         $("#progressDetail").textContent = job.detail || "";
         if (job.status === "cancelled") {
-          clearInterval(state.jobTimer);
+          state.jobId = null;
           $("#btnCancelJob").classList.add("hidden");
-          const btn = $("#btnGenerate"); btn.disabled = false; btn.textContent = "🎬 立即生成视频";
+          const btn = $("#btnGenerate"); btn.disabled = false; btn.textContent = "✅ 确认方案，立即生成视频";
           $("#progressStage").textContent = "已取消混剪";
           toast("已取消混剪", "", 2500);
           return;
         }
         if (job.status === "done") {
-          clearInterval(state.jobTimer);
+          state.jobId = null;
           $("#btnCancelJob").classList.add("hidden");
           const variants = (job.result || {}).variants || [];
           state.project.settings = { ...(state.project.settings || {}), variants };
           await finishGenerate(pid);
-        } else if (job.status === "error") {
-          clearInterval(state.jobTimer);
+          return;
+        }
+        if (job.status === "error") {
+          state.jobId = null;
           $("#btnCancelJob").classList.add("hidden");
           toast("混剪失败：" + (job.error || "未知错误"), "err", 6000);
           finishGenerate(pid);
+          return;
         }
-      } catch (e) { clearInterval(state.jobTimer); $("#btnCancelJob").classList.add("hidden"); toast(e.message, "err"); finishGenerate(pid); }
-    }, 700);
+        state.jobTimer = setTimeout(tick, 700);
+      } catch (e) {
+        state.jobId = null;
+        $("#btnCancelJob").classList.add("hidden");
+        toast(e.message, "err");
+        finishGenerate(pid);
+      }
+    }
+    state.jobTimer = setTimeout(tick, 700);
   }
 
   async function finishGenerate(pid) {
     if (state.project?.id !== pid) return;
-    const btn = $("#btnGenerate"); btn.disabled = false; btn.textContent = "🎬 立即生成视频";
+    const btn = $("#btnGenerate"); btn.disabled = false; btn.textContent = "✅ 确认方案，立即生成视频";
     $("#progressStage").textContent = "✓ 生成完成";
     const keepVariants = (state.project.settings || {}).variants;
     const updated = await api("GET", `/api/projects/${pid}`);
@@ -593,8 +726,242 @@
     toast("视频已生成", "ok", 3200);
   }
 
-  // ---------------- 设置 ----------------
-  async function openSettings(focusClone = false) {
+  function renderResult() {
+    const p = state.project;
+    const card = $("#resultCard");
+    if (!p || !p.output) { card.classList.add("hidden"); return; }
+    card.classList.remove("hidden");
+    const v = $("#resultVideo");
+    v.src = `/api/projects/${p.id}/output?v=${p.version || 0}`;
+    const rt = p.theme_resolved || {};
+    const vertical = rt.aspect === "9:16" || rt.width < rt.height;
+    $(".video-wrap").classList.toggle("vertical", vertical);
+    $("#btnDownload").href = `/api/projects/${p.id}/download`;
+    const srtBtn = $("#btnDownloadSrt");
+    if (srtBtn) srtBtn.href = `/api/projects/${p.id}/subtitles.srt`;
+    const covBtn = $("#btnDownloadCover");
+    if (covBtn) covBtn.href = `/api/projects/${p.id}/cover?v=${p.version || 0}`;
+    const segs = p.segments || [];
+    const themeObj = state.themes.find((t) => t.id === p.theme_id);
+    const styleLabel = themeObj ? ` · ${themeObj.name}` : "";
+    $("#resultMeta").textContent = `时长 ${p.output_duration || 0} 秒 · ${segs.length} 个镜头 · ${rt.aspect || (vertical ? "9:16" : "16:9")}${styleLabel}${p.version ? ` · 第 ${p.version} 版` : ""}`;
+    const vl = $("#variantList");
+    const variants = (p.settings || {}).variants || [];
+    if (variants.length) {
+      vl.classList.remove("hidden");
+      vl.innerHTML = variants.map((x) => `<div class="variant-item">
+        <span>版本 ${Number(x.index) + 1}${x.error ? "（失败）" : ""}</span>
+        ${x.error ? `<span class="muted">${esc(x.error)}</span>` : `<a class="btn ghost" href="/api/projects/${p.id}/variants/${esc((x.output || "").split("/").pop())}" download>⬇ 下载</a>`}
+      </div>`).join("");
+    } else { vl.classList.add("hidden"); vl.innerHTML = ""; }
+  }
+
+  // ---------------- BGM 列表、试听与自定义上传 ----------------
+  async function loadBgmTracks() {
+    try {
+      const r = await api("GET", "/api/bgm");
+      state.bgmTracks = r.tracks || [];
+      renderBgmOptions();
+    } catch (e) { state.bgmTracks = []; }
+  }
+
+  function renderBgmOptions(selectVal = "") {
+    const sel = $("#fBgm");
+    if (!sel) return;
+    const saved = selectVal || (state.project?.theme || {}).bgm || sel.value || "auto";
+    const tracks = state.bgmTracks || [];
+    const isCustom = saved && !["auto", "none", "random"].includes(saved) && !tracks.some((t) => t.name === saved);
+    let html = `<option value="auto">自动配乐</option><option value="none">不要音乐</option><option value="random">随机内置</option>`;
+    if (isCustom) {
+      html += `<optgroup label="★ 已上传自定义音乐"><option value="${esc(saved)}">🎵 ${esc(saved.split("/").pop())}</option></optgroup>`;
+    }
+    if (tracks.length) {
+      html += `<optgroup label="内置曲库（${tracks.length} 首）">` +
+        tracks.map((t) => `<option value="${esc(t.name)}">♪ ${esc(t.name.replace(/\.mp3$/i, ""))}</option>`).join("") +
+        `</optgroup>`;
+    }
+    sel.innerHTML = html;
+    if ([...sel.options].some((o) => o.value === saved)) sel.value = saved;
+  }
+
+  function previewBgm() {
+    const val = $("#fBgm")?.value || "auto";
+    if (val === "none") return toast("当前选择了「不要音乐」", "");
+    const btn = $("#btnPreviewBgm");
+    if (state.previewAudio && !state.previewAudio.paused && btn.dataset.playing === "1") {
+      try { state.previewAudio.pause(); state.previewAudio.currentTime = 0; } catch (e) {}
+      btn.dataset.playing = "0";
+      btn.textContent = "▶ 试听BGM";
+      return;
+    }
+    let url = "";
+    const tracks = state.bgmTracks || [];
+    if (val === "auto" || val === "random") {
+      if (!tracks.length) return toast("暂无内置 BGM 可试听", "err");
+      url = tracks[Math.floor(Math.random() * tracks.length)].url;
+    } else if (tracks.some((t) => t.name === val)) {
+      url = `/api/bgm/${encodeURIComponent(val)}`;
+    } else if (state.project?.id) {
+      url = `/api/projects/${state.project.id}/bgm/${encodeURIComponent(val.split("/").pop())}`;
+    }
+    if (!url) return toast("未找到可试听的音乐文件", "err");
+    playPreviewAudio(url);
+    btn.dataset.playing = "1";
+    btn.textContent = "■ 停止BGM";
+    if (state.previewAudio) {
+      state.previewAudio.onended = () => { btn.dataset.playing = "0"; btn.textContent = "▶ 试听BGM"; };
+    }
+  }
+
+  async function uploadCustomBgm(file) {
+    const pid = state.project?.id;
+    if (!pid || !file) return;
+    toast(`正在上传背景音乐：${file.name}…`);
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const r = await api("POST", `/api/projects/${pid}/bgm`, fd, true);
+      state.project.theme = { ...(state.project.theme || {}), bgm: r.bgm };
+      renderBgmOptions(r.bgm);
+      toast(`已设为本项目背景音乐：${r.name}`, "ok", 3000);
+    } catch (e) { toast("上传 BGM 失败：" + e.message, "err", 5000); }
+  }
+
+  // ---------------- 音色列表 & 主流程内联录音克隆 ----------------
+  async function refreshVoices(selectVoiceId = "") {
+    const vo = await api("GET", "/api/voices");
+    state.voices = vo.voices || [];
+    state.cloneProviders = vo.clone_providers || [];
+    const sel = $("#fVoice");
+    const cur = selectVoiceId || sel.value;
+    const builtin = state.voices.filter((v) => !v.cloned);
+    const cloned = state.voices.filter((v) => v.cloned);
+    const zhEdge = builtin.filter((v) => v.id.startsWith("zh-"));
+    const mimo = builtin.filter((v) => v.id.startsWith("mimo:"));
+    const other = builtin.filter((v) => !v.id.startsWith("zh-") && !v.id.startsWith("mimo:"));
+    const opt = (v) => `<option value="${esc(v.id)}">${esc(v.name)}${v.cloned ? " ★克隆" : "（" + (v.gender === "female" ? "女声" : "男声") + "）"} · ${esc(v.desc || "")}</option>`;
+    sel.innerHTML = (cloned.length ? `<optgroup label="★ 我的克隆音色">${cloned.map(opt).join("")}</optgroup>` : "")
+      + `<optgroup label="中文神经语音（免费）">${zhEdge.map(opt).join("")}</optgroup>`
+      + (mimo.length ? `<optgroup label="小米 MiMo 音色">${mimo.map(opt).join("")}</optgroup>` : "")
+      + (other.length ? `<optgroup label="英文 / 离线系统语音">${other.map(opt).join("")}</optgroup>` : "");
+    if (cur && state.voices.some((v) => v.id === cur)) sel.value = cur;
+    syncReviewVoice();
+
+    const cp = $("#inlineCloneProvider");
+    if (cp) {
+      const prev = cp.value;
+      cp.innerHTML = state.cloneProviders.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("");
+      if (prev && state.cloneProviders.some((p) => p.id === prev)) cp.value = prev;
+    }
+    syncInlineCloneKeyHint();
+    renderClonedPills();
+  }
+
+  function renderClonedPills() {
+    const box = $("#inlineClonedPills");
+    if (!box) return;
+    const cloned = state.voices.filter((v) => v.cloned);
+    if (!cloned.length) { box.classList.add("hidden"); box.innerHTML = ""; return; }
+    box.classList.remove("hidden");
+    const cur = $("#fVoice")?.value;
+    box.innerHTML = cloned.map((v) => `<span class="clone-pill ${v.id === cur ? "active" : ""}">
+      <button type="button" data-use-clone="${esc(v.id)}">★ ${esc(v.name)}</button>
+      <button type="button" data-del-clone="${esc(v.id)}" title="删除">✕</button>
+    </span>`).join("");
+  }
+
+  function syncInlineCloneKeyHint() {
+    const prov = $("#inlineCloneProvider")?.value || "fish";
+    const hint = $("#inlineCloneKeyHint");
+    const input = $("#inlineCloneKey");
+    if (!hint || !input) return;
+    const s = state.settings || {};
+    const kmap = { elevenlabs: s.tts?.elevenlabs_key, fish: s.tts?.fish_key, mimo: s.tts?.mimo_key };
+    const configured = Boolean(kmap[prov]);
+    hint.textContent = configured ? "（已配置）" : "（未配置）";
+    input.placeholder = configured ? "已保存 Key，留空即可复用" : `请输入 ${prov} 的 API Key`;
+  }
+
+  function setInlineCloneFile(file, sourceDesc = "") {
+    if (!file) return;
+    state.cloneAudioFile = file;
+    if (state.cloneAudioUrl) URL.revokeObjectURL(state.cloneAudioUrl);
+    state.cloneAudioUrl = URL.createObjectURL(file);
+    $("#cloneFileLabel").textContent = `🎵 已选择：${file.name}（${Math.max(1, Math.round(file.size / 1024))} KB）`;
+    $("#btnPlayRecorded").classList.remove("hidden");
+    if (sourceDesc) $("#inlineRecordHint").textContent = sourceDesc;
+  }
+
+  let recorder = null, recChunks = [], recTimer = null;
+  async function toggleInlineRecord() {
+    const btn = $("#btnInlineRecord"), hint = $("#inlineRecordHint");
+    if (recorder && recorder.state === "recording") {
+      recorder.stop();
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      return toast("当前浏览器不支持麦克风录音，请直接点击左侧上传录音文件", "err");
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+      recChunks = [];
+      recorder = new MediaRecorder(stream);
+      recorder.ondataavailable = (e) => { if (e.data && e.data.size) recChunks.push(e.data); };
+      recorder.onstop = () => {
+        stream.getTracks().forEach((t) => t.stop());
+        clearInterval(recTimer);
+        btn.textContent = "● 现场录音";
+        const blob = new Blob(recChunks, { type: recorder.mimeType || "audio/webm" });
+        const file = new File([blob], "现场录音.webm", { type: blob.type });
+        setInlineCloneFile(file, `✓ 录音完成（${Math.max(1, Math.round(blob.size / 1024))} KB），可先试听原声，确认后点「上传并克隆音色」`);
+        recorder = null;
+      };
+      recorder.start();
+      btn.textContent = "■ 停止录音";
+      let sec = 0;
+      hint.textContent = "正在录音…请用自然语气说 10~30 秒";
+      recTimer = setInterval(() => { sec++; hint.textContent = `正在录音… ${sec} 秒（建议 10~30 秒后点停止）`; }, 1000);
+    } catch (e) {
+      toast("无法访问麦克风：" + (e.message || e), "err", 4000);
+    }
+  }
+
+  async function submitInlineClone() {
+    const f = state.cloneAudioFile || $("#inlineCloneFile").files[0];
+    if (!f) return toast("请先上传一段录音文件，或点「现场录音」录制人声", "err");
+    const out = $("#inlineCloneResult"); out.textContent = "正在上传并克隆音色…";
+    const btn = $("#btnInlineCloneSubmit"); btn.disabled = true;
+    try {
+      const prov = $("#inlineCloneProvider").value || "fish";
+      const cloneKey = ($("#inlineCloneKey")?.value || "").trim();
+      if (cloneKey && cloneKey !== "***") {
+        const keyField = { elevenlabs: "elevenlabs_key", mimo: "mimo_key", fish: "fish_key" }[prov];
+        if (keyField) {
+          await api("POST", "/api/settings", { tts: { [keyField]: cloneKey } });
+          state.settings = await api("GET", "/api/settings");
+        }
+      }
+      const fd = new FormData();
+      fd.append("file", f);
+      fd.append("name", $("#inlineCloneName").value.trim() || "我的声音");
+      fd.append("provider", prov);
+      fd.append("text", $("#inlineCloneText").value.trim());
+      const r = await api("POST", "/api/voices/clone", fd, true);
+      out.textContent = `✓ 克隆成功：${r.voice.name}`;
+      await refreshVoices(r.voice.id);
+      saveScriptDraft();
+      $("#inlineClonePanel").classList.add("hidden");
+      toast(`已克隆并自动选用「${r.voice.name}」`, "ok", 4000);
+    } catch (e) { out.textContent = "✗ " + e.message; }
+    finally { btn.disabled = false; }
+  }
+
+  // ---------------- 高级设置弹窗 ----------------
+  async function loadSettingsQuietly() {
+    try { state.settings = await api("GET", "/api/settings"); syncInlineCloneKeyHint(); } catch (e) {}
+  }
+
+  async function openSettings() {
     try {
       const s = await api("GET", "/api/settings");
       state.settings = s;
@@ -633,13 +1000,7 @@
         <span><i class="dot ok"></i>配音：${esc(st.tts_engine || "edge")}</span>
         <span><i class="dot ${st.stock_configured ? "ok" : "warn"}"></i>在线素材 ${st.stock_configured ? "已配置" : "未配置（可选）"}</span>`;
       $("#llmTestResult").textContent = ""; $("#ttsTestResult").textContent = "";
-      const rh = $("#recordHint"); if (rh) rh.textContent = "";
-      syncCloneKey();
       $("#settingsModal").classList.remove("hidden");
-      if (focusClone) {
-        const el = $("#cloneSection");
-        if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
-      }
     } catch (e) { toast(e.message, "err"); }
   }
 
@@ -654,20 +1015,6 @@
   }
 
   function settingsPayload() {
-    const cloneProv = $("#setCloneProvider")?.value || "fish";
-    const cloneKey = $("#setCloneKey")?.value || "";
-    const ttsBase = {
-      engine: $("#setTtsEngine").value, azure_region: $("#setAzureRegion").value.trim(), azure_key: $("#setAzureKey").value,
-      minimax_key: $("#setMinimaxKey").value, elevenlabs_key: $("#setElevenKey").value, siliconflow_key: $("#setSiliconKey").value,
-      fish_key: $("#setFishKey").value, mimo_key: $("#setMimoKey").value,
-      openai_base_url: $("#setTtsUrl").value.trim(), openai_api_key: $("#setTtsKey").value,
-      openai_model: $("#setTtsModel").value.trim(),
-    };
-    if (cloneKey) {
-      if (cloneProv === "elevenlabs") ttsBase.elevenlabs_key = cloneKey;
-      else if (cloneProv === "mimo") ttsBase.mimo_key = cloneKey;
-      else ttsBase.fish_key = cloneKey;
-    }
     return {
       llm: { provider: $("#setLlmProvider").value, base_url: $("#setLlmUrl").value.trim(), api_key: $("#setLlmKey").value, model: $("#setLlmModel").value.trim() },
       vision: {
@@ -676,7 +1023,13 @@
         base_url: $("#setVisionUrl").value.trim(),
         api_key: $("#setVisionKey").value,
       },
-      tts: ttsBase,
+      tts: {
+        engine: $("#setTtsEngine").value, azure_region: $("#setAzureRegion").value.trim(), azure_key: $("#setAzureKey").value,
+        minimax_key: $("#setMinimaxKey").value, elevenlabs_key: $("#setElevenKey").value, siliconflow_key: $("#setSiliconKey").value,
+        fish_key: $("#setFishKey").value, mimo_key: $("#setMimoKey").value,
+        openai_base_url: $("#setTtsUrl").value.trim(), openai_api_key: $("#setTtsKey").value,
+        openai_model: $("#setTtsModel").value.trim(),
+      },
       stock: { pexels_key: $("#setPexelsKey").value, pixabay_key: $("#setPixabayKey").value },
       bgm: { auto: $("#setBgmAuto").checked, volume: parseFloat($("#setBgmVolume").value) || 0.15 },
     };
@@ -685,6 +1038,8 @@
   async function saveSettings() {
     try {
       await api("POST", "/api/settings", settingsPayload());
+      state.settings = await api("GET", "/api/settings");
+      syncInlineCloneKeyHint();
       $("#settingsModal").classList.add("hidden");
       toast("设置已保存", "ok");
     } catch (e) { toast(e.message, "err"); }
@@ -706,128 +1061,17 @@
         text: "您好，这是配音测试。",
         engine: $("#setTtsEngine").value,
         voice: $("#fVoice").value,
+        rate: $("#fVoiceRate")?.value || "+0%",
         tts: payload.tts,
       });
-      if (r.ok) { new Audio(r.audio_url).play(); out.textContent = `✓ 成功（${r.duration.toFixed(1)}s）`; }
+      if (r.ok) { playPreviewAudio(r.audio_url); out.textContent = `✓ 成功（${r.duration.toFixed(1)}s）`; }
       else out.textContent = "✗ " + r.error;
     } catch (e) { out.textContent = "✗ " + e.message; }
   }
 
-  // ---------------- 音色与声音克隆 ----------------
-  async function refreshVoices(selectVoiceId = "") {
-    const vo = await api("GET", "/api/voices");
-    state.voices = vo.voices || [];
-    state.cloneProviders = vo.clone_providers || [];
-    const sel = $("#fVoice");
-    const cur = selectVoiceId || sel.value;
-    const builtin = state.voices.filter((v) => !v.cloned);
-    const cloned = state.voices.filter((v) => v.cloned);
-    const zhEdge = builtin.filter((v) => v.id.startsWith("zh-"));
-    const mimo = builtin.filter((v) => v.id.startsWith("mimo:"));
-    const other = builtin.filter((v) => !v.id.startsWith("zh-") && !v.id.startsWith("mimo:"));
-    const opt = (v) => `<option value="${esc(v.id)}">${esc(v.name)}${v.cloned ? " ★克隆" : "（" + (v.gender === "female" ? "女声" : "男声") + "）"} · ${esc(v.desc || "")}</option>`;
-    // 克隆音色置顶，方便直接选用
-    sel.innerHTML = (cloned.length ? `<optgroup label="★ 我的克隆音色">${cloned.map(opt).join("")}</optgroup>` : "")
-      + `<optgroup label="中文神经语音（免费）">${zhEdge.map(opt).join("")}</optgroup>`
-      + (mimo.length ? `<optgroup label="小米 MiMo 音色">${mimo.map(opt).join("")}</optgroup>` : "")
-      + (other.length ? `<optgroup label="英文 / 离线系统语音">${other.map(opt).join("")}</optgroup>` : "");
-    if (cur && state.voices.some((v) => v.id === cur)) sel.value = cur;
-    const cp = $("#setCloneProvider");
-    if (cp) cp.innerHTML = state.cloneProviders.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("");
-    syncCloneKey();
-    renderClonedList(cloned);
-  }
-
-  function syncCloneKey() {
-    const prov = $("#setCloneProvider")?.value || "fish";
-    const keyInput = $("#setCloneKey");
-    if (!keyInput) return;
-    const s = state.settings || {};
-    const kmap = { elevenlabs: s.tts?.elevenlabs_key, fish: s.tts?.fish_key, mimo: s.tts?.mimo_key };
-    const pmap = { elevenlabs: "ElevenLabs API Key", fish: "Fish Audio API Key", mimo: "小米 MiMo API Key" };
-    const key = kmap[prov] || "";
-    keyInput.value = key === "***" ? "***" : key;
-    keyInput.placeholder = pmap[prov] || "API Key";
-  }
-
-  function renderClonedList(cloned) {
-    const box = $("#clonedList");
-    if (!box) return;
-    box.innerHTML = cloned.length ? cloned.map((v) => `<div class="variant-item">
-      <span>★ ${esc(v.name)} <span class="muted">${esc(v.provider || "")}</span></span>
-      <div class="btn-row" style="margin-top:0">
-        <button class="mini-btn" data-use-clone="${esc(v.id)}">选用</button>
-        <button class="mini-btn" data-del-clone="${esc(v.id)}">删除</button>
-      </div>
-    </div>`).join("") : "";
-  }
-
-  // 浏览器直接录音（MediaRecorder），录完自动填入参考音频
-  let recorder = null, recChunks = [], recTimer = null;
-  async function toggleRecord() {
-    const btn = $("#btnRecordVoice"), hint = $("#recordHint");
-    if (recorder && recorder.state === "recording") {
-      recorder.stop();
-      return;
-    }
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      return toast("当前浏览器不支持录音，请改用「参考音频」上传文件", "err");
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
-      recChunks = [];
-      recorder = new MediaRecorder(stream);
-      recorder.ondataavailable = (e) => { if (e.data && e.data.size) recChunks.push(e.data); };
-      recorder.onstop = () => {
-        stream.getTracks().forEach((t) => t.stop());
-        clearInterval(recTimer);
-        btn.textContent = "● 开始录音";
-        const blob = new Blob(recChunks, { type: recorder.mimeType || "audio/webm" });
-        const file = new File([blob], "我的录音.webm", { type: blob.type });
-        const dt = new DataTransfer();
-        dt.items.add(file);
-        $("#setCloneFile").files = dt.files;
-        hint.textContent = `已录制 ${Math.round(blob.size / 1024)}KB，可点「上传并克隆音色」`;
-        recorder = null;
-      };
-      recorder.start();
-      btn.textContent = "■ 停止录音";
-      let sec = 0;
-      hint.textContent = "正在录音…请用平常的语气说一段话（10~30 秒）";
-      recTimer = setInterval(() => { sec++; hint.textContent = `正在录音… ${sec} 秒（说 10~30 秒后点停止）`; }, 1000);
-    } catch (e) {
-      toast("无法访问麦克风：" + (e.message || e), "err", 4000);
-    }
-  }
-
-  async function cloneVoice() {
-    const f = $("#setCloneFile").files[0];
-    if (!f) return toast("请先选择或录制一段人声录音（mp3/wav/m4a）", "err");
-    const out = $("#cloneResult"); out.textContent = "上传中，正在克隆…";
-    const btn = $("#btnCloneVoice"); btn.disabled = true;
-    try {
-      const prov = $("#setCloneProvider").value || "fish";
-      const cloneKey = ($("#setCloneKey")?.value || "").trim();
-      if (cloneKey && cloneKey !== "***") {
-        const keyField = { elevenlabs: "elevenlabs_key", mimo: "mimo_key", fish: "fish_key" }[prov];
-        if (keyField) await api("POST", "/api/settings", { tts: { [keyField]: cloneKey } });
-      }
-      const fd = new FormData();
-      fd.append("file", f);
-      fd.append("name", $("#setCloneName").value.trim() || "我的音色");
-      fd.append("provider", prov);
-      fd.append("text", $("#setCloneText").value.trim());
-      const r = await api("POST", "/api/voices/clone", fd, true);
-      out.textContent = `✓ 克隆成功：${r.voice.name}`;
-      await refreshVoices(r.voice.id);
-      saveScriptDraft();
-      toast(`已克隆并选中音色「${r.voice.name}」，可直接生成视频`, "ok", 4000);
-    } catch (e) { out.textContent = "✗ " + e.message; }
-    finally { btn.disabled = false; }
-  }
-
   // ---------------- 事件绑定 ----------------
   function bind() {
+    // 顶部项目管理
     $("#projectSelect").addEventListener("change", (e) => openProject(e.target.value));
     $("#btnNewProject").addEventListener("click", async () => {
       const name = prompt("给新项目起个名字", "新视频项目");
@@ -855,8 +1099,8 @@
       toast("已删除项目", "ok");
     });
 
-    $("#btnSettings").addEventListener("click", () => openSettings(false));
-    $("#btnOpenClone").addEventListener("click", () => openSettings(true));
+    // 设置弹窗
+    $("#btnSettings").addEventListener("click", openSettings);
     $("#btnCloseSettings").addEventListener("click", () => $("#settingsModal").classList.add("hidden"));
     $("#btnCancelSettings").addEventListener("click", () => $("#settingsModal").classList.add("hidden"));
     $("#settingsModal").addEventListener("click", (e) => { if (e.target === $("#settingsModal")) $("#settingsModal").classList.add("hidden"); });
@@ -864,28 +1108,9 @@
     $("#btnSaveSettings").addEventListener("click", saveSettings);
     $("#btnTestLlm").addEventListener("click", testLlm);
     $("#btnTestTts").addEventListener("click", testTts);
-    $("#btnCloneVoice").addEventListener("click", cloneVoice);
-    $("#btnRecordVoice").addEventListener("click", toggleRecord);
     $("#setLlmProvider").addEventListener("change", () => applyProviderPreset(true));
-    $("#setCloneProvider").addEventListener("change", syncCloneKey);
-    $("#clonedList").addEventListener("click", async (e) => {
-      const useBtn = e.target.closest("[data-use-clone]");
-      if (useBtn) {
-        $("#fVoice").value = useBtn.dataset.useClone;
-        saveScriptDraft();
-        $("#settingsModal").classList.add("hidden");
-        toast("已切换为该克隆音色", "ok");
-        return;
-      }
-      const b = e.target.closest("[data-del-clone]");
-      if (!b) return;
-      if (!confirm("删除这个克隆音色？")) return;
-      await api("DELETE", `/api/voices/cloned/${encodeURIComponent(b.dataset.delClone)}`);
-      await refreshVoices();
-      toast("已删除", "ok");
-    });
 
-    // 上传素材与 AI 视觉识别
+    // 素材上传 & 拖拽排序
     $("#btnDescribeAll").addEventListener("click", describeAllAssets);
     const dz = $("#dropzone"), fi = $("#fileInput");
     dz.addEventListener("click", () => fi.click());
@@ -894,8 +1119,8 @@
     dz.addEventListener("dragleave", () => dz.classList.remove("drag"));
     dz.addEventListener("drop", (e) => { e.preventDefault(); dz.classList.remove("drag"); uploadFiles(e.dataTransfer.files); });
 
-    // 素材删除与拖拽排序
-    $("#assetGrid").addEventListener("click", async (e) => {
+    const grid = $("#assetGrid");
+    grid.addEventListener("click", async (e) => {
       const del = e.target.closest("[data-del]");
       if (!del) return;
       if (!confirm("删除这个素材？")) return;
@@ -904,7 +1129,6 @@
       renderAssets();
       toast("已删除", "ok");
     });
-    const grid = $("#assetGrid");
     grid.addEventListener("dragstart", (e) => {
       const card = e.target.closest(".asset-card");
       if (!card) return;
@@ -926,12 +1150,11 @@
       const dragging = grid.querySelector(".asset-card.dragging");
       if (!dragging) return;
       const rect = over.getBoundingClientRect();
-      const before = e.clientX < rect.left + rect.width / 2;
-      grid.insertBefore(dragging, before ? over : over.nextSibling);
+      grid.insertBefore(dragging, e.clientX < rect.left + rect.width / 2 ? over : over.nextSibling);
     });
     grid.addEventListener("drop", (e) => { e.preventDefault(); });
 
-    // 在线素材
+    // 在线空镜
     $("#btnStockSearch").addEventListener("click", searchStock);
     $("#stockQuery").addEventListener("keydown", (e) => { if (e.key === "Enter") searchStock(); });
     $("#stockGrid").addEventListener("click", (e) => {
@@ -939,25 +1162,238 @@
       if (b) addStockItem(Number(b.dataset.add));
     });
 
-    // 步骤 2：文案模式 / 上传文字文件 / AI 生成 / 试听音色
-    $$("#scriptModeToggle button").forEach((b) => b.addEventListener("click", () => setScriptMode(b.dataset.mode)));
+    // 风格选择（步骤 1 卡片墙 & 步骤 2 摘要条同步）
+    $("#styleGrid").addEventListener("click", (e) => {
+      const card = e.target.closest("[data-theme]");
+      if (card) selectTheme(card.dataset.theme, true);
+    });
+    $("#reviewThemeSel").addEventListener("change", (e) => selectTheme(e.target.value, true));
+
+    // 配音与内联录音克隆
+    $("#fVoice").addEventListener("change", () => { syncReviewVoice(); renderClonedPills(); saveScriptDraft(); });
+    $("#reviewVoiceSel").addEventListener("change", (e) => {
+      $("#fVoice").value = e.target.value;
+      renderClonedPills();
+      saveScriptDraft();
+    });
+    $("#fVoiceRate").addEventListener("change", saveScriptDraft);
+    $("#btnPreviewVoice").addEventListener("click", () => {
+      const firstLine = ($("#fScript").value.trim().split(/[\n。！？!?]/)[0] || "").trim();
+      previewVoiceText(firstLine || $("#fTopic").value.trim(), $("#btnPreviewVoice"), "▶ 试听");
+    });
+
+    $("#btnToggleInlineClone").addEventListener("click", () => {
+      $("#inlineClonePanel").classList.toggle("hidden");
+      syncInlineCloneKeyHint();
+    });
+    $("#btnCloseInlineClone").addEventListener("click", () => $("#inlineClonePanel").classList.add("hidden"));
+
+    const cdz = $("#cloneDropzone"), cfi = $("#inlineCloneFile");
+    cdz.addEventListener("click", () => cfi.click());
+    cfi.addEventListener("change", () => {
+      if (cfi.files[0]) setInlineCloneFile(cfi.files[0], "✓ 已载入本地录音文件，可先点「听原声」确认再克隆");
+    });
+    cdz.addEventListener("dragover", (e) => { e.preventDefault(); cdz.classList.add("drag"); });
+    cdz.addEventListener("dragleave", () => cdz.classList.remove("drag"));
+    cdz.addEventListener("drop", (e) => {
+      e.preventDefault(); cdz.classList.remove("drag");
+      const f = e.dataTransfer.files[0];
+      if (f) setInlineCloneFile(f, "✓ 已载入本地录音文件，可先点「听原声」确认再克隆");
+    });
+    $("#btnInlineRecord").addEventListener("click", toggleInlineRecord);
+    $("#btnPlayRecorded").addEventListener("click", () => {
+      if (state.cloneAudioUrl) playPreviewAudio(state.cloneAudioUrl);
+    });
+    $("#inlineCloneProvider").addEventListener("change", syncInlineCloneKeyHint);
+    $("#btnInlineCloneSubmit").addEventListener("click", submitInlineClone);
+
+    $("#inlineClonedPills").addEventListener("click", async (e) => {
+      const useBtn = e.target.closest("[data-use-clone]");
+      if (useBtn) {
+        $("#fVoice").value = useBtn.dataset.useClone;
+        syncReviewVoice();
+        renderClonedPills();
+        saveScriptDraft();
+        toast("已切换为该克隆音色", "ok");
+        return;
+      }
+      const delBtn = e.target.closest("[data-del-clone]");
+      if (delBtn) {
+        if (!confirm("删除这个克隆音色？")) return;
+        await api("DELETE", `/api/voices/cloned/${encodeURIComponent(delBtn.dataset.delClone)}`);
+        await refreshVoices();
+        toast("已删除克隆音色", "ok");
+      }
+    });
+
+    // 一键场景模板（优先同步后端 /api/presets，保留本地兜底）
+    $("#scenePresets").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-preset]");
+      if (!btn) return;
+      const preset = applyScenePreset(btn.dataset.preset, { setDuration: true, persist: true });
+      if (!preset) return;
+      state.showAllTemplates = false;
+      renderScriptTemplates();
+      toast(`已套用「${preset.name}」场景配置（已同步节奏、运镜与文案模板）`, "ok", 2600);
+    });
+
+    // 一键复刻参考视频
+    $("#btnUploadRefVideo")?.addEventListener("click", () => $("#refVideoInput")?.click());
+    $("#refVideoInput")?.addEventListener("change", (e) => {
+      if (e.target.files[0]) uploadRefVideo(e.target.files[0]);
+      e.target.value = "";
+    });
+    $("#btnApplyReplicate")?.addEventListener("click", () => applyReplicate(false));
+    $("#btnApplyReplicateDirect")?.addEventListener("click", () => applyReplicate(true));
+
+    // 真人 3D 数字人（上传照片自动创建与切换）
+    $("#btnUploadAvatar3d")?.addEventListener("click", () => $("#avatar3dInput")?.click());
+    $("#avatar3dInput")?.addEventListener("change", (e) => {
+      if (e.target.files[0]) uploadAvatar3d(e.target.files[0]);
+      e.target.value = "";
+    });
+    $("#avatar3dGrid")?.addEventListener("click", async (e) => {
+      const del = e.target.closest("[data-del-av3d]");
+      if (del) {
+        e.stopPropagation();
+        if (!confirm("删除这个 3D 数字人？")) return;
+        const aid = del.dataset.delAv3d;
+        await api("DELETE", `/api/avatars/${encodeURIComponent(aid)}`);
+        if (state.avatarId === aid) state.avatarId = "";
+        await loadAvatars3d();
+        toast("已删除 3D 数字人", "ok", 2000);
+        return;
+      }
+      const card = e.target.closest("[data-av3d-id]");
+      if (card) {
+        const aid = card.dataset.av3dId;
+        const togglingOff = state.avatarId === aid;
+        state.avatarId = togglingOff ? "" : aid;
+        if ($("#fAvatar")) $("#fAvatar").checked = !togglingOff;
+        renderAvatars3d();
+        if (state.project?.id) {
+          const nextAv = { ...(state.project.avatar || {}), enabled: !togglingOff, avatar_id: state.avatarId };
+          state.project.avatar = nextAv;
+          api("PATCH", `/api/projects/${state.project.id}`, { avatar: nextAv }).catch(() => {});
+        }
+        toast(togglingOff ? "已取消选用该 3D 数字人" : "已启用该真人 3D 数字人出镜", "ok", 2200);
+      }
+    });
+
+    // 文案模板点击套用 & 展开全部
+    $("#scriptTemplateGrid")?.addEventListener("click", (e) => {
+      const card = e.target.closest("[data-tpl-id]");
+      if (card) applyScriptTemplate(card.dataset.tplId);
+    });
+    $("#btnToggleAllTpls")?.addEventListener("click", () => {
+      state.showAllTemplates = !state.showAllTemplates;
+      renderScriptTemplates();
+    });
+
+    // 一键按当前主题/场景生成口播文案
+    $("#btnQuickGenScript")?.addEventListener("click", async () => {
+      const pid = state.project?.id;
+      if (!pid) return;
+      const btn = $("#btnQuickGenScript");
+      const orig = btn.textContent;
+      btn.disabled = true; btn.textContent = "✨ 生成中…";
+      try {
+        const topic = $("#fTopic").value.trim() || state.project?.name || "实景视频介绍";
+        const r = await api("POST", `/api/projects/${pid}/script/generate`, {
+          topic,
+          tone: $("#fTone")?.value.trim() || "专业、自然、有感染力",
+          duration: Number($("#fDuration")?.value || 30),
+          scene: state.scene,
+          source: "auto",
+        });
+        $("#fScript").value = r.script || "";
+        state.scriptSource = r.source || "local";
+        state.activeTemplateId = "";
+        renderScriptTemplates();
+        toast(`已按${state.scene ? `「${state.presets[state.scene]?.name || state.scene}」` : "通用"}规则生成文案（约 ${r.estimate_duration}s）`, "ok", 2600);
+      } catch (e) {
+        toast("生成文案失败：" + e.message, "err", 4000);
+      } finally {
+        btn.disabled = false; btn.textContent = orig;
+      }
+    });
+
+    // 文案导入与草稿自动保存
     $("#btnUploadScript").addEventListener("click", () => $("#scriptFileInput").click());
     $("#scriptFileInput").addEventListener("change", (e) => { loadScriptFile(e.target.files[0]); e.target.value = ""; });
-    $("#btnAiGenOnly").addEventListener("click", aiGenerateScriptOnly);
-    $("#btnPreviewVoice").addEventListener("click", previewSelectedVoice);
-    $("#fScript").addEventListener("input", () => { state.scriptSource = "user"; saveScriptDraft(); });
+    $("#fScript").addEventListener("input", () => {
+      state.scriptSource = "user";
+      if (state.activeTemplateId) {
+        state.activeTemplateId = "";
+        $$("#scriptTemplateGrid .tpl-card.active").forEach((c) => c.classList.remove("active"));
+      }
+      saveScriptDraft();
+    });
     $("#fTopic").addEventListener("input", saveScriptDraft);
-    $("#fVoice").addEventListener("change", saveScriptDraft);
-    $("#fVoiceRate")?.addEventListener("change", saveScriptDraft);
 
-    // 方向
-    $$("#orientationToggle button").forEach((b) => b.addEventListener("click", () => {
-      state.orientation = b.dataset.value;
-      $$("#orientationToggle button").forEach((x) => x.classList.toggle("active", x === b));
-    }));
+    // 步骤 1 → 步骤 2 双 CTA
+    $("#btnGoReview").addEventListener("click", () => previewStoryboard(false));
+    $("#btnAutoBuildDirect").addEventListener("click", () => previewStoryboard(true));
 
-    // 步骤 3：切换分镜对应素材时实时更新缩略图
+    // 步骤 2：逐镜调整与确认
+    $("#btnAddShot").addEventListener("click", addNewShot);
+    $("#btnReGenScript").addEventListener("click", () => previewStoryboard(false));
+    $("#btnBack1").addEventListener("click", () => goStep(1));
+    $("#btnGenerate").addEventListener("click", generate);
+    $("#btnRegenerate").addEventListener("click", generate);
+    $("#btnEditAgain").addEventListener("click", () => { goStep(2); });
+    $("#btnCancelJob").addEventListener("click", async () => {
+      if (!state.jobId) return;
+      try { await api("POST", `/api/jobs/${state.jobId}/cancel`, {}); toast("正在取消…", "", 1500); }
+      catch (e) { toast(e.message, "err"); }
+    });
+
+    $("#scriptLines").addEventListener("input", (e) => {
+      const ta = e.target.closest(".sl-text");
+      if (ta) {
+        const idx = Number(ta.dataset.i);
+        if (state.scriptLines[idx]) {
+          state.scriptLines[idx].text = ta.value;
+          const durEl = ta.closest(".script-line")?.querySelector(".sl-dur");
+          if (durEl) durEl.textContent = `~${estLineSec(ta.value).toFixed(1)}s`;
+          updateReviewSummary();
+        }
+        return;
+      }
+      const st = e.target.closest(".sl-start-input");
+      if (st) {
+        const idx = Number(st.dataset.i);
+        const val = Math.max(0, Number(st.value) || 0);
+        if (state.scriptLines[idx]) {
+          state.scriptLines[idx].asset_start = val;
+          // 防抖 350ms 实时刷新该视频入点秒数的真实画面缩略图
+          const card = st.closest(".script-line");
+          const aid = state.scriptLines[idx].asset_id;
+          const pid = state.project?.id;
+          clearTimeout(st._seekTimer);
+          st._seekTimer = setTimeout(() => {
+            const img = card?.querySelector(".sl-thumb img");
+            if (img && pid && aid) {
+              img.src = `/api/projects/${pid}/preview-frame?asset_id=${encodeURIComponent(aid)}&at=${val.toFixed(2)}&v=${Date.now()}`;
+            }
+          }, 350);
+        }
+        return;
+      }
+      const ti = e.target.closest(".sl-title-input");
+      if (ti) {
+        const idx = Number(ti.dataset.i);
+        if (state.scriptLines[idx]) state.scriptLines[idx].title = ti.value;
+      }
+    });
+
     $("#scriptLines").addEventListener("change", (e) => {
+      const effSel = e.target.closest(".sl-effect-sel");
+      if (effSel) {
+        const idx = Number(effSel.dataset.i);
+        if (state.scriptLines[idx]) state.scriptLines[idx].effect = effSel.value;
+        return;
+      }
       const sel = e.target.closest(".sl-asset-sel");
       if (!sel) return;
       const idx = Number(sel.dataset.i);
@@ -966,57 +1402,380 @@
       if (state.scriptLines[idx] && asset) {
         state.scriptLines[idx].asset_id = aid;
         state.scriptLines[idx].asset_start = 0.0;
+        state.scriptLines[idx].kind = asset.kind;
         state.scriptLines[idx].thumb_url = asset.thumb_url || null;
-        const card = sel.closest(".script-line");
-        const thumb = $(".sl-thumb", card);
-        if (thumb) {
-          let img = thumb.querySelector("img");
-          if (asset.thumb_url) {
-            if (!img) { img = document.createElement("img"); thumb.prepend(img); }
-            img.src = asset.thumb_url;
-          } else if (img) {
-            img.remove();
-          }
-        }
+        renderScriptLines();
       }
     });
 
-    // 步骤导航按钮
-    $("#btnNext1").addEventListener("click", () => {
-      if (!visualAssets().length) return toast("请先上传至少一张图片或视频", "err");
-      goStep(2);
+    $("#scriptLines").addEventListener("click", (e) => {
+      const pv = e.target.closest("[data-preview-line]");
+      if (pv) {
+        const i = Number(pv.dataset.previewLine);
+        const txt = state.scriptLines[i]?.text || "";
+        if (!txt.trim()) return toast("该镜文案为空", "err");
+        previewVoiceText(txt, pv, "🔊");
+        return;
+      }
+      const up = e.target.closest("[data-move-up]");
+      if (up) {
+        const i = Number(up.dataset.moveUp);
+        if (i > 0 && i < state.scriptLines.length) {
+          [state.scriptLines[i - 1], state.scriptLines[i]] = [state.scriptLines[i], state.scriptLines[i - 1]];
+          renderScriptLines();
+        }
+        return;
+      }
+      const dn = e.target.closest("[data-move-down]");
+      if (dn) {
+        const i = Number(dn.dataset.moveDown);
+        if (i >= 0 && i + 1 < state.scriptLines.length) {
+          [state.scriptLines[i], state.scriptLines[i + 1]] = [state.scriptLines[i + 1], state.scriptLines[i]];
+          renderScriptLines();
+        }
+        return;
+      }
+      const del = e.target.closest("[data-del-line]");
+      if (del) {
+        const i = Number(del.dataset.delLine);
+        if (state.scriptLines.length <= 1) return toast("至少保留一个分镜", "err");
+        state.scriptLines.splice(i, 1);
+        renderScriptLines();
+      }
     });
-    $("#btnBack2").addEventListener("click", () => goStep(1));
-    $("#btnNext2").addEventListener("click", previewStoryboard);
-    $("#btnBack3").addEventListener("click", () => goStep(2));
-    $("#btnNext3").addEventListener("click", () => {
-      const lines = $$("#scriptLines .sl-text").map((t) => t.value.trim()).filter(Boolean);
-      if (!lines.length) return toast("至少保留一句口播文案", "err");
-      goStep(4);
+
+    // BGM 试听与自定义上传
+    $("#btnPreviewBgm").addEventListener("click", previewBgm);
+    $("#btnUploadBgm").addEventListener("click", () => $("#bgmFileInput").click());
+    $("#bgmFileInput").addEventListener("change", (e) => {
+      if (e.target.files[0]) uploadCustomBgm(e.target.files[0]);
+      e.target.value = "";
     });
-    $("#btnBack4").addEventListener("click", () => goStep(3));
-    $("#btnReGenScript").addEventListener("click", previewStoryboard);
-    $("#btnGenerate").addEventListener("click", generate);
-    $("#btnRegenerate").addEventListener("click", generate);
-    $("#btnCancelJob").addEventListener("click", async () => {
-      if (!state.jobId) return;
-      try { await api("POST", `/api/jobs/${state.jobId}/cancel`, {}); toast("正在取消…", "", 1500); }
-      catch (e) { toast(e.message, "err"); }
+
+    // 一键复制完整口播文案
+    $("#btnCopyScript").addEventListener("click", async () => {
+      const segs = state.project?.segments || [];
+      const text = segs.length ? segs.map((s) => s.text).filter(Boolean).join("\n") : ($("#fScript")?.value || "").trim();
+      if (!text) return toast("暂无可复制的口播文案", "err");
+      try {
+        await navigator.clipboard.writeText(text);
+        toast("已复制完整口播文案到剪贴板", "ok", 2200);
+      } catch (e) {
+        const ta = document.createElement("textarea");
+        ta.value = text; document.body.appendChild(ta); ta.select();
+        document.execCommand("copy"); ta.remove();
+        toast("已复制完整口播文案", "ok", 2200);
+      }
     });
+
+    // 快捷键：步骤 2 按 Ctrl/Cmd + Enter 立即生成
+    document.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && state.step === 2 && !$("#btnGenerate").disabled) {
+        e.preventDefault();
+        generate();
+      }
+    });
+
+    // 顶部步骤条切换
     $$(".step-chip").forEach((c) => c.addEventListener("click", () => {
       const n = Number(c.dataset.step);
-      if (n >= 3 && !state.scriptLines.length) {
+      if (n === 2 && !state.scriptLines.length) {
         if (!visualAssets().length) return toast("请先上传图片或视频素材", "err");
-        return toast("请先在第 2 步点「下一步：预览分镜」", "");
+        previewStoryboard(false);
+        return;
       }
       goStep(n);
     }));
   }
 
+  const DEFAULT_TOPIC_BY_SCENE = {
+    realestate: "这套实景好房",
+    social: "这个宝藏好物",
+    tech: "这款新品",
+    vlog: "这座城市",
+  };
+
+  function renderScriptTemplates() {
+    const grid = $("#scriptTemplateGrid");
+    if (!grid) return;
+    const all = state.templates || [];
+    const activeScene = state.scene;
+    let list = all;
+    if (activeScene && !state.showAllTemplates) {
+      list = all.filter((t) => t.scene === activeScene);
+    } else if (!activeScene && !state.showAllTemplates) {
+      // 未选场景时，默认展示 4 个场景各 1 套代表模板，避免铺满屏幕
+      const seen = new Set();
+      list = all.filter((t) => {
+        if (seen.has(t.scene)) return false;
+        seen.add(t.scene);
+        return true;
+      });
+    }
+    const labelEl = $("#tplSceneLabel");
+    if (labelEl) {
+      if (activeScene && !state.showAllTemplates) {
+        const p = state.presets[activeScene];
+        labelEl.textContent = `（${p ? p.name : activeScene} · ${list.length} 套）`;
+      } else {
+        labelEl.textContent = `（全部场景 · 共 ${all.length} 套）`;
+      }
+    }
+    const toggleBtn = $("#btnToggleAllTpls");
+    if (toggleBtn) {
+      toggleBtn.textContent = state.showAllTemplates
+        ? (activeScene ? "只看当前场景" : "收起为精选 4 套")
+        : `展开全部 ${all.length} 套`;
+    }
+    grid.innerHTML = list.map((t) => {
+      const p = state.presets[t.scene];
+      const icon = p?.icon || "📝";
+      const isAct = state.activeTemplateId === t.id;
+      return `<button type="button" class="tpl-card${isAct ? " active" : ""}" data-tpl-id="${esc(t.id)}" title="${esc(t.desc)}">
+        <div class="tpl-card-top">
+          <span>${icon} ${esc(t.name)}</span>
+          <span class="tpl-tag">${esc(t.tag)}</span>
+        </div>
+        <div class="tpl-desc">${esc(t.desc)}</div>
+      </button>`;
+    }).join("");
+  }
+
+  const FALLBACK_PRESETS = {
+    realestate: { id: "realestate", name: "房产实景带看", theme_id: "estate_warm", tone: "沉稳真诚、第一视角实景带看口吻，按入户动线推进，突出采光格局与真实居住体验", duration: 45, transition: "natural", voice_rate: "+0%", intro: false, summary_hint: "68 样本蒸馏 · 第一视角入户动线 · 单镜 2.8–4.5s · 硬切/微叠化 ≤0.3s · BGM 轻底噪" },
+    social: { id: "social", name: "抖音/小红书竖屏种草", theme_id: "vertical_vlog", tone: "轻快高能、第一人称真实种草，直击痛点、结果前置、短句高频切镜", duration: 28, transition: "none", voice_rate: "+10%", intro: false, summary_hint: "78 样本蒸馏 · 21–34s 完播峰值 · 单镜 1.5–2.5s · 1.3s 痛点钩子 · 利落直切" },
+    tech: { id: "tech", name: "产品 / 科技数码评测", theme_id: "tech_dark", tone: "冷静克制、专业实测、高信息密度，结论前置并在中段客观指出优缺点", duration: 45, transition: "natural", voice_rate: "+5%", intro: false, summary_hint: "76 样本蒸馏 · 结论前置 + 中段客观优缺点 · 单镜 2.0–3.2s · 微距 B-Roll 切镜" },
+    vlog: { id: "vlog", name: "生活 / 旅行 Vlog", theme_id: "warm_story", tone: "温暖治愈、第一视角沉浸叙事，有画面呼吸感与情绪余韵，像和朋友轻声聊天", duration: 45, transition: "natural", voice_rate: "-5%", intro: false, summary_hint: "80 样本蒸馏 · 五景别叙事 + 呼吸感节奏 · 单镜 2.2–3.8s · 温暖氛围 BGM" },
+  };
+
+  function setSelectIfValid(el, val, fallback = "") {
+    if (!el) return;
+    if (val != null && [...el.options].some((o) => o.value === String(val))) {
+      el.value = String(val);
+    } else if (fallback && [...el.options].some((o) => o.value === fallback)) {
+      el.value = fallback;
+    }
+  }
+
+  function applyScenePreset(sceneId, { setDuration = true, persist = true } = {}) {
+    const preset = state.presets[sceneId] || FALLBACK_PRESETS[sceneId];
+    if (!preset) return null;
+    state.scene = sceneId;
+    $$("#scenePresets .preset-chip").forEach((b) => b.classList.toggle("active", b.dataset.preset === sceneId));
+    selectTheme(preset.theme_id || preset.theme, persist);
+    if ($("#fTone")) $("#fTone").value = preset.tone || "";
+    if (setDuration && $("#fDuration")) $("#fDuration").value = String(preset.duration || 30);
+    setSelectIfValid($("#fTransition"), preset.transition || "natural", "natural");
+    setSelectIfValid($("#fVoiceRate"), preset.voice_rate || "+0%", "+0%");
+    if ($("#fIntroOutro")) $("#fIntroOutro").checked = Boolean(preset.intro);
+    renderSceneHint();
+    if (persist && state.project?.id) {
+      const nextSettings = { ...(state.project.settings || {}), scene: sceneId };
+      state.project.settings = nextSettings;
+      api("PATCH", `/api/projects/${state.project.id}`, {
+        settings: nextSettings,
+        voice_rate: $("#fVoiceRate")?.value || "+0%",
+      }).catch(() => {});
+    }
+    return preset;
+  }
+
+  function applyScriptTemplate(tplId) {
+    const tpl = (state.templates || []).find((t) => t.id === tplId);
+    if (!tpl) return;
+    // 若当前未选该模板对应场景，同步并持久化场景预设
+    if (tpl.scene && state.scene !== tpl.scene) {
+      applyScenePreset(tpl.scene, { setDuration: false, persist: true });
+    }
+    const topicVal = $("#fTopic")?.value.trim() || DEFAULT_TOPIC_BY_SCENE[tpl.scene] || "本期主题";
+    const filled = String(tpl.body || "").replaceAll("{topic}", topicVal);
+    $("#fScript").value = filled;
+    if ($("#fDuration") && tpl.duration) $("#fDuration").value = String(tpl.duration);
+    state.scriptSource = "user";
+    state.activeTemplateId = tpl.id;
+    renderScriptTemplates();
+    saveScriptDraft();
+    toast(`已套用「${tpl.name}」文案模板，可直接微调或点下一步`, "ok", 2600);
+  }
+
+  function renderSceneHint() {
+    const el = $("#sceneHint");
+    if (!el) return;
+    const p = state.scene ? (state.presets[state.scene] || FALLBACK_PRESETS[state.scene]) : null;
+    if (!p || !p.summary_hint) {
+      el.classList.add("hidden");
+      el.innerHTML = "";
+      return;
+    }
+    el.innerHTML = `💡 <b>${esc(p.name)}</b>：${esc(p.summary_hint)}`;
+    el.classList.remove("hidden");
+  }
+
+  async function loadPresets() {
+    try {
+      const r = await api("GET", "/api/presets");
+      const list = r.presets || [];
+      state.presets = Object.fromEntries(list.map((p) => [p.id, p]));
+      state.templates = list.flatMap((p) => p.templates || []);
+      renderScriptTemplates();
+    } catch (e) {
+      state.presets = {};
+      state.templates = [];
+    }
+  }
+
+  // ---------------- 一键复刻参考视频 ----------------
+  function renderRefBlueprint() {
+    const body = $("#refBlueprintBody");
+    if (!body) return;
+    const bp = state.refBlueprint;
+    if (!bp || !(bp.shots || []).length) {
+      body.classList.add("hidden");
+      return;
+    }
+    body.classList.remove("hidden");
+    const sumEl = $("#refSummary");
+    if (sumEl) {
+      sumEl.innerHTML = `✅ 已拆解 <b>${esc(bp.filename || "参考视频")}</b>：${esc(bp.summary || "")}`;
+    }
+    const strip = $("#refShotsStrip");
+    if (strip) {
+      strip.innerHTML = (bp.shots || []).map((s) => `
+        <div class="rep-shot" title="${esc(s.role)} · ${s.start}s–${s.end}s">
+          ${s.thumb_url ? `<img src="${esc(s.thumb_url)}?v=${Date.now()}" alt="">` : `<div style="height:68px;background:#161b26"></div>`}
+          <div class="rep-shot-meta"><span>#${s.index} ${esc(s.role)}</span><b>${Number(s.duration || 0).toFixed(1)}s</b></div>
+        </div>
+      `).join("");
+    }
+  }
+
+  async function uploadRefVideo(file) {
+    const pid = state.project?.id;
+    if (!pid) return;
+    const btn = $("#btnUploadRefVideo");
+    const orig = btn.textContent;
+    btn.disabled = true; btn.textContent = "⏳ 正在拆解参考视频…";
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const r = await api("POST", `/api/projects/${pid}/replicate/analyze`, fd, true);
+      state.refBlueprint = r.blueprint || null;
+      if (state.project) {
+        state.project.settings = { ...(state.project.settings || {}), reference: state.refBlueprint };
+      }
+      renderRefBlueprint();
+      const rec = state.refBlueprint?.recommended;
+      if (rec?.scene) {
+        applyScenePreset(rec.scene, { setDuration: false, persist: false });
+        if (rec.theme_id) selectTheme(rec.theme_id, false);
+        setSelectIfValid($("#fTransition"), rec.transition, "natural");
+        setSelectIfValid($("#fVoiceRate"), rec.voice_rate, "+0%");
+      }
+      toast(`参考视频拆解完成（${state.refBlueprint?.shot_count || 0} 镜），点「一键复刻」即可套用到你的素材`, "ok", 3500);
+    } catch (e) {
+      toast("参考视频分析失败：" + e.message, "err", 5000);
+    } finally {
+      btn.disabled = false; btn.textContent = orig;
+    }
+  }
+
+  async function applyReplicate(autoRender = false) {
+    const pid = state.project?.id;
+    if (!pid) return;
+    if (!state.refBlueprint) return toast("请先上传参考视频", "err");
+    if (!visualAssets().length) return toast("请先上传至少 1 张你自己的图片或视频素材", "err");
+    const btn = autoRender ? $("#btnApplyReplicateDirect") : $("#btnApplyReplicate");
+    const orig = btn.textContent;
+    btn.disabled = true; btn.textContent = autoRender ? "⚡ 正在复刻并出片…" : "✨ 正在复刻分镜…";
+    try {
+      const r = await api("POST", `/api/projects/${pid}/replicate/apply`, {
+        topic: $("#fTopic")?.value.trim() || "",
+        script: $("#fScript")?.value.trim() || "",
+      });
+      if (r.script) $("#fScript").value = r.script;
+      state.scriptSource = r.script_source || "local_replica";
+      state.scriptLines = r.lines || [];
+      const rec = r.recommended || {};
+      if (rec.scene) applyScenePreset(rec.scene, { setDuration: false, persist: false });
+      if (rec.theme_id) selectTheme(rec.theme_id, false);
+      if (rec.transition) setSelectIfValid($("#fTransition"), rec.transition, "natural");
+      if (rec.voice_rate) setSelectIfValid($("#fVoiceRate"), rec.voice_rate, "+0%");
+      renderScriptLines();
+      goStep(2);
+      toast(`已按参考视频复刻 ${state.scriptLines.length} 个镜头！`, "ok", 2800);
+      if (autoRender) generate();
+    } catch (e) {
+      toast("一键复刻失败：" + e.message, "err", 5000);
+    } finally {
+      btn.disabled = false; btn.textContent = orig;
+    }
+  }
+
+  // ---------------- 真人 3D 数字人 ----------------
+  function renderAvatars3d() {
+    const grid = $("#avatar3dGrid");
+    if (!grid) return;
+    const list = state.avatars || [];
+    if (!list.length) {
+      grid.innerHTML = `<span class="muted" style="font-size:12px">还没有自定义 3D 数字人，点击右侧上传一张正面人像照即可自动生成</span>`;
+      return;
+    }
+    grid.innerHTML = list.map((a) => {
+      const isAct = state.avatarId === a.id;
+      return `<div class="av3d-card${isAct ? " active" : ""}" data-av3d-id="${esc(a.id)}" title="点击启用/取消该真人 3D 数字人">
+        ${isAct ? `<span class="av3d-badge">使用中 ✓</span>` : `<span class="av3d-badge" style="background:rgba(15,20,30,.75);color:#cbd5e1">3D 真人</span>`}
+        <img src="${esc(a.preview_url || a.thumb_url)}" alt="${esc(a.name)}">
+        <div class="av3d-foot">
+          <span>${esc(a.name)}</span>
+          <button type="button" class="av3d-del" data-del-av3d="${esc(a.id)}" title="删除">✕</button>
+        </div>
+      </div>`;
+    }).join("");
+  }
+
+  async function loadAvatars3d() {
+    try {
+      const r = await api("GET", "/api/avatars");
+      state.avatars = r.avatars || [];
+      renderAvatars3d();
+    } catch (e) {
+      state.avatars = [];
+    }
+  }
+
+  async function uploadAvatar3d(file) {
+    const btn = $("#btnUploadAvatar3d");
+    const orig = btn.textContent;
+    btn.disabled = true; btn.textContent = "✨ 正在构建 3D 数字人…";
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const customName = ($("#avatar3dName")?.value || "").trim() || file.name.replace(/\.[^.]+$/, "").slice(0, 16) || "我的 3D 数字人";
+      fd.append("name", customName);
+      const r = await api("POST", "/api/avatars/create", fd, true);
+      const av = r.avatar;
+      if (av?.id) {
+        state.avatarId = av.id;
+        if ($("#fAvatar")) $("#fAvatar").checked = true;
+        if (state.project?.id) {
+          const nextAv = { ...(state.project.avatar || {}), enabled: true, avatar_id: av.id };
+          state.project.avatar = nextAv;
+          api("PATCH", `/api/projects/${state.project.id}`, { avatar: nextAv }).catch(() => {});
+        }
+      }
+      await loadAvatars3d();
+      toast(`真人 3D 数字人「${av?.name || customName}」已创建并自动启用！`, "ok", 3200);
+    } catch (e) {
+      toast("创建 3D 数字人失败：" + e.message, "err", 5000);
+    } finally {
+      btn.disabled = false; btn.textContent = orig;
+    }
+  }
+
   async function init() {
     bind();
     try {
-      await refreshVoices();
+      await Promise.all([loadThemes(), loadPresets(), loadAvatars3d(), loadBgmTracks(), refreshVoices(), loadSettingsQuietly()]);
       await loadProjects();
       goStep(1);
     } catch (e) { toast("初始化失败：" + e.message, "err", 6000); }

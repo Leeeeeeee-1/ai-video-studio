@@ -285,8 +285,17 @@ class AvatarStream:
 
     def __init__(self, style: str = "professional", size: int = 480, card_bg: bool = True,
                  fps: int = 30, envelope: list[float] | None = None,
-                 step: float = 0.04, speaking_ranges: list[tuple[float, float]] | None = None):
-        self.av = AvatarRenderer(style, size)
+                 step: float = 0.04, speaking_ranges: list[tuple[float, float]] | None = None,
+                 avatar_id: str | None = None):
+        self.av = None
+        if avatar_id:
+            try:
+                from .avatar_3d import Photo3DAvatarRenderer
+                self.av = Photo3DAvatarRenderer(avatar_id, size=size)
+            except Exception:
+                self.av = None
+        if self.av is None:
+            self.av = AvatarRenderer(style, size)
         self.size = int(size)
         self.card_bg = card_bg
         self.fps = fps
@@ -306,9 +315,13 @@ class AvatarStream:
         return self.av.render_frame(t, env, speaking, nod, self.card_bg)
 
     def iter_raw_frames(self, duration: float, fps: int | None = None):
+        from . import cancel
+
         fps = fps or self.fps
         n = int(math.ceil(duration * fps))
         for i in range(n):
+            if i % 15 == 0:
+                cancel.check()
             t = i / fps
             img = self.frame_at(t).convert("RGBA")
             yield img.tobytes()

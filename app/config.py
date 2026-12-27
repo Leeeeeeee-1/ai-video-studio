@@ -1,6 +1,7 @@
 """全局配置：路径、ffmpeg、字体、AI 引擎设置。"""
 from __future__ import annotations
 
+import functools
 import json
 import os
 import threading
@@ -98,6 +99,7 @@ CJK_FONT_CANDIDATES = [
 FFMPEG_NAME = "ffmpeg"
 
 
+@functools.lru_cache(maxsize=1)
 def find_cjk_font() -> str | None:
     for p in CJK_FONT_CANDIDATES:
         if Path(p).exists():
@@ -187,6 +189,7 @@ def save_settings(patch: dict) -> dict:
     return load_settings()
 
 
+@functools.lru_cache(maxsize=1)
 def ffmpeg_exe() -> str:
     """优先使用 imageio-ffmpeg 自带的 ffmpeg 二进制。"""
     try:

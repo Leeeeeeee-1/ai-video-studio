@@ -2,17 +2,22 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import hashlib
+import hmac
 import json
+import logging
+import os
 import re
 import threading
 import time
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import analyzer, bgm, cancel, providers, realestate, render, script_gen, stock, store, tts, vision, voice_clone
+from . import analyzer, avatar_3d, bgm, cancel, presets, providers, realestate, render, replicator, script_gen, stock, store, tts, vision, voice_clone
 from .config import DATA_DIR, STATIC_DIR, load_settings, save_settings
 from .models import (GenerateScriptRequest, Project, RenderRequest, ScriptSegment,
                      UpdateProjectRequest)
@@ -20,7 +25,25 @@ from .ffmpeg_utils import probe_media
 from .store import (abs_path, asset_dir, audio_dir, create_project, delete_project, list_projects, load_project, new_id, project_dir, save_project)
 from .themes import get_theme, list_themes
 
+logger = logging.getLogger("video_studio")
 app = FastAPI(title="视频制作工作台", version="1.0.0")
+
+
+@app.middleware("http")
+async def _optional_access_token_auth(request: Request, call_next):
+    """可选访问令牌鉴权：仅在设置 STUDIO_ACCESS_TOKEN 环境变量时对 /api/* 生效。"""
+    expected = (os.environ.get("STUDIO_ACCESS_TOKEN") or "").strip()
+    if expected and request.url.path.startswith("/api/"):
+        auth = request.headers.get("authorization") or ""
+        provided = ""
+        if auth.lower().startswith("bearer "):
+            provided = auth[7:].strip()
+        if not provided:
+            provided = (request.headers.get("x-api-key") or request.query_params.get("token") or "").strip()
+        if not provided or not hmac.compare_digest(provided, expected):
+            return JSONResponse({"detail": "未授权：请提供有效的访问令牌"}, status_code=401)
+    return await call_next(request)
+
 
 # 全局渲染任务表：{job_id: {status, progress, stage, detail, logs, result, error, project_id}}
 JOBS: dict[str, dict] = {}
@@ -67,6 +90,9 @@ def _extract_docx_text(raw: bytes) -> str:
     with zipfile.ZipFile(io.BytesIO(raw)) as zf:
         if "word/document.xml" not in zf.namelist():
             raise ValueError("无效的 docx 文件")
+        info = zf.getinfo("word/document.xml")
+        if info.file_size > 20 * 1024 * 1024:
+            raise ValueError("docx 正文内容过大")
         xml_bytes = zf.read("word/document.xml")
     root = ET.fromstring(xml_bytes)
     ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
@@ -117,6 +143,8 @@ def _proj_out(proj: Project) -> dict:
     resolved = get_theme(proj.theme_id, proj.theme)
     d["theme_resolved"] = resolved.model_dump()
     d["voice_list"] = tts.VOICES + voice_clone.as_voice_options()
+    active = _active_job_for(proj.id)
+    d["active_job_id"] = active["job_id"] if active else None
     return d
 
 
@@ -186,11 +214,12 @@ def api_test_tts(body: dict = None):
     body = body or {}
     text = (body.get("text") or "您好，这是配音测试。").strip()[:80]
     voice = body.get("voice") or "zh-CN-XiaoxiaoNeural"
+    rate = body.get("rate") or "+0%"
     engine = body.get("engine")
     cfg_override = body.get("tts") if isinstance(body.get("tts"), dict) else None
     d = audio_dir("_tts_test")
     try:
-        r = tts.synthesize_segment(text, voice, "+0%", d, new_id("t"), engine=engine, cfg_override=cfg_override)
+        r = tts.synthesize_segment(text, voice, rate, d, new_id("t"), engine=engine, cfg_override=cfg_override)
         # 只保留最近 10 个试听文件
         try:
             files = sorted(d.glob("*"), key=lambda f: f.stat().st_mtime, reverse=True)
@@ -285,6 +314,157 @@ def api_themes():
     return {"themes": list_themes()}
 
 
+@app.get("/api/presets")
+def api_presets():
+    return {"presets": presets.list_presets()}
+
+
+@app.get("/api/templates")
+def api_templates(scene: str = ""):
+    return {"templates": presets.list_templates(scene)}
+
+
+# ----------------------------- 真人 3D 数字人 -----------------------------
+
+@app.get("/api/avatars")
+def api_list_avatars():
+    return {"avatars": avatar_3d.list_avatars()}
+
+
+@app.post("/api/avatars/create")
+async def api_create_avatar(file: UploadFile = File(...), name: str = Form("我的 3D 数字人")):
+    ext = Path(file.filename or "photo.jpg").suffix.lower() or ".jpg"
+    if ext not in (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".heic", ".heif"):
+        raise HTTPException(400, "请上传常见图片格式（jpg / png / webp）")
+    raw = await file.read(15 * 1024 * 1024 + 1)
+    if len(raw) > 15 * 1024 * 1024:
+        raise HTTPException(413, "人像图片不能超过 15 MB")
+    tmp = avatar_3d.AVATARS_DIR / f"_upload_{new_id('av')}{ext}"
+    avatar_3d.AVATARS_DIR.mkdir(parents=True, exist_ok=True)
+    tmp.write_bytes(raw)
+    try:
+        item = avatar_3d.create_3d_avatar_from_photo(tmp, name=name)
+        return {"avatar": item}
+    except Exception as e:
+        raise HTTPException(400, f"3D 数字人创建失败：{e}")
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+@app.get("/api/avatars/{aid}/thumb")
+def api_avatar_thumb(aid: str):
+    if "/" in aid or "\\" in aid or ".." in aid:
+        raise HTTPException(400, "非法数字人 ID")
+    p = avatar_3d.AVATARS_DIR / aid / "thumb.jpg"
+    if not p.exists():
+        p = avatar_3d.AVATARS_DIR / aid / "source.png"
+    if not p.exists():
+        raise HTTPException(404, "数字人缩略图不存在")
+    return FileResponse(str(p))
+
+
+@app.get("/api/avatars/{aid}/preview")
+def api_avatar_preview(aid: str):
+    if "/" in aid or "\\" in aid or ".." in aid:
+        raise HTTPException(400, "非法数字人 ID")
+    p = avatar_3d.AVATARS_DIR / aid / "preview.webp"
+    if not p.exists():
+        p = avatar_3d.AVATARS_DIR / aid / "preview.png"
+    if not p.exists():
+        p = avatar_3d.AVATARS_DIR / aid / "source.png"
+    if not p.exists():
+        raise HTTPException(404, "数字人预览不存在")
+    return FileResponse(str(p))
+
+
+@app.delete("/api/avatars/{aid}")
+def api_delete_avatar(aid: str):
+    if "/" in aid or "\\" in aid or ".." in aid:
+        raise HTTPException(400, "非法数字人 ID")
+    if not avatar_3d.delete_avatar(aid):
+        raise HTTPException(404, "数字人不存在")
+    return {"ok": True}
+
+
+# ----------------------------- 一键复刻参考视频 -----------------------------
+
+@app.post("/api/projects/{pid}/replicate/analyze")
+async def api_replicate_analyze(pid: str, file: UploadFile = File(...)):
+    _get(pid)
+    ext = Path(file.filename or "ref.mp4").suffix.lower() or ".mp4"
+    if ext not in (".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi"):
+        raise HTTPException(400, "请上传常见视频格式（mp4 / mov / webm / mkv）")
+    ref_dir = replicator.reference_dir(pid)
+    dst = ref_dir / f"reference{ext}"
+    max_bytes = 300 * 1024 * 1024
+    written = 0
+    with open(dst, "wb") as out:
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            written += len(chunk)
+            if written > max_bytes:
+                out.close()
+                dst.unlink(missing_ok=True)
+                raise HTTPException(413, "参考视频不能超过 300 MB")
+            out.write(chunk)
+    try:
+        blueprint = replicator.analyze_reference_video(pid, dst, filename=file.filename or dst.name)
+    except Exception as e:
+        raise HTTPException(400, f"参考视频分析失败：{e}")
+    with store.project_lock(pid):
+        proj = _get(pid)
+        proj.settings = {**(proj.settings or {}), "reference": blueprint}
+        save_project(proj)
+    return {"blueprint": blueprint}
+
+
+@app.get("/api/projects/{pid}/reference/thumbs/{name}")
+def api_reference_thumb(pid: str, name: str):
+    if "/" in name or "\\" in name or ".." in name:
+        raise HTTPException(400, "非法文件名")
+    p = replicator.reference_dir(pid) / "thumbs" / name
+    if not p.exists():
+        raise HTTPException(404, "缩略图不存在")
+    return FileResponse(str(p))
+
+
+@app.post("/api/projects/{pid}/replicate/apply")
+def api_replicate_apply(pid: str, body: dict = None):
+    body = body or {}
+    proj = _get(pid)
+    blueprint = (proj.settings or {}).get("reference")
+    if not blueprint:
+        raise HTTPException(400, "请先上传并分析一条参考视频")
+    visual = [a for a in proj.assets if a.kind in ("video", "image")]
+    if not visual:
+        raise HTTPException(400, "请先在第 1 步上传你自己的图片或视频素材，用于替换参考视频画面")
+    topic = (body.get("topic") or proj.topic or "").strip()
+    custom_script = (body.get("script") or "").strip()
+    try:
+        res = replicator.build_replicated_storyboard(pid, blueprint, visual, topic=topic, custom_script=custom_script)
+    except Exception as e:
+        raise HTTPException(400, str(e))
+    rec = res.get("recommended") or {}
+    with store.project_lock(pid):
+        fresh = _get(pid)
+        if topic:
+            fresh.topic = topic
+        fresh.script = res["script"]
+        fresh.ai_script_source = res["script_source"]
+        if rec.get("theme_id"):
+            fresh.theme_id = rec["theme_id"]
+        if rec.get("voice_rate"):
+            fresh.voice_rate = rec["voice_rate"]
+        fresh.settings = {**(fresh.settings or {}), "scene": rec.get("scene") or ""}
+        save_project(fresh)
+    return res
+
+
 @app.get("/api/voices")
 def api_voices():
     return {"voices": tts.VOICES + voice_clone.as_voice_options(),
@@ -368,8 +548,8 @@ def api_get_project(pid: str):
         if not _active_job_for(pid):
             with store.project_lock(pid):
                 _cleanup_orphan_audio(pid, _get(pid).segments, force=True)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning("获取项目时清理孤儿配音失败(%s): %s", pid, e)
     return _proj_out(proj)
 
 
@@ -379,9 +559,11 @@ def api_update_project(pid: str, req: UpdateProjectRequest):
         proj = _get(pid)
         old_script = proj.script
         data = req.model_dump(exclude_none=True)
-        for k in ("name", "topic", "script", "voice", "voice_rate", "avatar", "settings"):
+        for k in ("name", "topic", "script", "voice", "voice_rate", "avatar"):
             if k in data:
                 setattr(proj, k, data[k])
+        if "settings" in data and isinstance(data["settings"], dict):
+            proj.settings = {**(proj.settings or {}), **data["settings"]}
         if "theme_id" in data and data["theme_id"] != proj.theme_id:
             # 切换主题预设：清空旧主题的视觉覆盖（保留文案/音乐/数字人开关等用户内容）
             from .themes import reset_visual_override
@@ -392,7 +574,7 @@ def api_update_project(pid: str, req: UpdateProjectRequest):
             # 仅保存用户覆盖字段（主题预设的配色等不复制），切主题时自动跟随新预设
             merged_theme = clean_override({**(proj.theme or {}), **data["theme"]})
             bgm_val = merged_theme.get("bgm")
-            if bgm_val and bgm_val not in ("random", "auto") and not str(bgm_val).startswith("output"):
+            if bgm_val and bgm_val not in ("random", "auto", "none") and not str(bgm_val).startswith("output"):
                 if abs_path(pid, str(bgm_val)) is None:
                     merged_theme.pop("bgm", None)
             proj.theme = merged_theme
@@ -423,6 +605,14 @@ def api_update_project(pid: str, req: UpdateProjectRequest):
 @app.delete("/api/projects/{pid}")
 def api_delete_project(pid: str):
     _get(pid)
+    # 若项目存在进行中的渲染/混剪任务，先发取消信号避免后台线程写回已删目录
+    with JOBS_LOCK:
+        for j in JOBS.values():
+            if j.get("project_id") == pid and j.get("status") in ("queued", "running"):
+                j["cancel_requested"] = True
+                ev = j.get("_cancel_event")
+                if ev is not None:
+                    ev.set()
     delete_project(pid)
     return {"ok": True}
 
@@ -439,15 +629,15 @@ def _process_uploaded_assets(pid: str, staged: list[tuple[str, Path]]) -> tuple[
             if asset.kind == "video":
                 try:
                     asset.analysis = analyzer.analyze_video(abs_path(pid, asset.path))
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.warning("上传后视频分析失败(%s/%s): %s", pid, asset.id, e)
             elif asset.kind == "audio":
                 try:
                     asset.analysis = {"duration": probe_media(abs_path(pid, asset.path)).get("duration", 0)}
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.warning("上传后音频探测失败(%s/%s): %s", pid, asset.id, e)
             asset.tags = analyzer.auto_tag_asset(asset)
-            # 若已配置视觉模型，上传时自动识别画面内容（失败静默，不影响上传）
+            # 若已配置视觉模型，上传时自动识别画面内容（失败记录日志，不影响上传）
             if asset.kind in ("image", "video") and providers.is_vision_ready():
                 try:
                     vres = vision.describe_asset(abs_path(pid, asset.path), asset.kind, asset.duration)
@@ -456,8 +646,8 @@ def _process_uploaded_assets(pid: str, staged: list[tuple[str, Path]]) -> tuple[
                         asset.vision_meta = vres
                         if vres.get("tags"):
                             asset.tags = list(dict.fromkeys((asset.tags or []) + vres["tags"]))
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.warning("上传后视觉识别失败(%s/%s): %s", pid, asset.id, e)
             imported.append(asset)
         except Exception as e:
             failed.append({"name": name, "error": str(e)[:200]})
@@ -611,8 +801,8 @@ def api_analyze_all(pid: str):
         if asset.kind == "video":
             try:
                 analyses[asset.id] = analyzer.analyze_video(abs_path(pid, asset.path))
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("视频分析失败(%s/%s): %s", pid, asset.id, e)
     with store.project_lock(pid):
         proj = _get(pid)
         for asset in proj.assets:
@@ -624,7 +814,7 @@ def api_analyze_all(pid: str):
 
 
 def _describe_assets_batch(pid: str, asset_ids: list[str] | None = None, force: bool = False) -> tuple[int, list]:
-    """批量调用视觉 API 识别素材画面内容（网络调用放锁外，写回放锁内）。"""
+    """批量调用视觉 API 识别素材画面内容（并发网络调用放锁外，写回放锁内）。"""
     proj = _get(pid)
     targets = [
         a for a in proj.assets
@@ -634,14 +824,29 @@ def _describe_assets_batch(pid: str, asset_ids: list[str] | None = None, force: 
     ]
     if not targets:
         return 0, proj.assets
-    results: dict[str, dict] = {}
-    for a in targets:
+
+    def _describe_one(a):
         p = abs_path(pid, a.path)
         if not p or not p.exists():
-            continue
-        vres = vision.describe_asset(p, a.kind, a.duration)
+            return a.id, None
+        try:
+            return a.id, vision.describe_asset(p, a.kind, a.duration)
+        except Exception as e:
+            logger.warning("视觉识别素材失败(%s/%s): %s", pid, a.id, e)
+            return a.id, None
+
+    results: dict[str, dict] = {}
+    workers = max(1, min(4, len(targets)))
+    if workers == 1:
+        aid, vres = _describe_one(targets[0])
         if vres:
-            results[a.id] = vres
+            results[aid] = vres
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            for aid, vres in pool.map(_describe_one, targets):
+                if vres:
+                    results[aid] = vres
+
     with store.project_lock(pid):
         fresh = _get(pid)
         for a in fresh.assets:
@@ -682,17 +887,25 @@ def api_describe_single_asset(pid: str, aid: str):
 @app.post("/api/projects/{pid}/script/generate")
 def api_generate_script(pid: str, req: GenerateScriptRequest):
     _get(pid)
-    text, source = script_gen.generate_script(req.topic, req.audience, req.tone, req.duration,
-                                              req.extra, req.source)
+    preset = presets.get_preset(req.scene)
+    text, source = script_gen.generate_script(
+        req.topic, req.audience, req.tone, req.duration,
+        req.extra, req.source, scene=req.scene,
+    )
+    max_chars = preset.max_chars if preset else 0
     with store.project_lock(pid):
         proj = _get(pid)
         proj.topic = req.topic
         proj.script = text
         proj.ai_script_source = source
+        if preset:
+            proj.settings = {**(proj.settings or {}), "scene": preset.id}
         proj.segments = []
         save_project(proj)
-    return {"script": text, "source": source, "sentences": script_gen.split_sentences(text),
-            "estimate_duration": script_gen.estimate_duration(text)}
+    return {"script": text, "source": source,
+            "sentences": script_gen.split_sentences(text, max_chars=max_chars),
+            "estimate_duration": script_gen.estimate_duration(text),
+            "scene": preset.id if preset else ""}
 
 
 @app.post("/api/projects/{pid}/script/estimate")
@@ -707,7 +920,7 @@ def api_estimate(pid: str, body: dict):
 def _synthesize_segments(pid: str, texts: list[str], voice: str, rate: str,
                          old_segments: list[ScriptSegment], force: bool = False,
                          on_progress=None) -> list[ScriptSegment]:
-    """为若干句文案生成分镜配音：同文同音色且文件存在时复用旧配音，否则重新合成。
+    """为若干句文案并发生成分镜配音：同文同音色且文件存在时复用旧配音，否则并发合成。
 
     返回的每个分镜 audio_voice/audio_rate 记录生成参数，换音色/语速时会自动重做。
     on_progress(i, total, text) 可选，用于上报逐句进度。
@@ -717,17 +930,18 @@ def _synthesize_segments(pid: str, texts: list[str], voice: str, rate: str,
     old_by_text: dict[str, ScriptSegment] = {}
     for s in old_segments:
         old_by_text.setdefault(s.text, s)
+
     def _content_path(src: Path) -> Path:
         """按内容哈希命名配音文件，同文同音色天然去重，也避免按序号命名被后续镜头覆盖。"""
-        import hashlib
         h = hashlib.sha1(src.read_bytes()).hexdigest()[:12]
         return adir / f"{h}.wav"
 
-    out: list[ScriptSegment] = []
     total = max(1, len(texts))
+    out: list[ScriptSegment | None] = [None] * len(texts)
+    todo: list[tuple[int, str, str]] = []
+    done_cnt = 0
+
     for i, text in enumerate(texts):
-        if on_progress:
-            on_progress(i, total, text)
         sid = f"seg{i:02d}"
         prev = old_by_text.get(text)
         reuse = False
@@ -743,27 +957,68 @@ def _synthesize_segments(pid: str, texts: list[str], voice: str, rate: str,
                 if not dst.exists():
                     dst.write_bytes(src.read_bytes())
                 seg.audio_path = str(dst.relative_to(project_dir(pid)))
-            except Exception:
-                pass
-            out.append(seg)
-            continue
-        r = tts.synthesize_segment(text, voice, rate, adir, sid)
-        wav = Path(r["audio_path"])
+            except Exception as e:
+                logger.warning("复用配音去重失败(%s): %s", sid, e)
+            out[i] = seg
+            done_cnt += 1
+            if on_progress:
+                on_progress(done_cnt - 1, total, text)
+        else:
+            todo.append((i, sid, text))
+
+    cancel_ev = cancel.get_event()
+
+    def _synth_one(item: tuple[int, str, str]) -> tuple[int, str, ScriptSegment]:
+        idx, sid, text = item
+        cancel.set_event(cancel_ev)
         try:
-            dst = _content_path(wav)
-            if dst != wav:
-                wav.replace(dst)
-                wav = dst
-        except Exception:
-            pass
-        out.append(ScriptSegment(
-            id=sid, text=text,
-            audio_path=str(wav.relative_to(project_dir(pid))),
-            audio_duration=r["duration"], subtitle_chunks=r["chunks"],
-            audio_voice=voice, audio_rate=rate,
-        ))
-    _cleanup_orphan_audio(pid, out)
-    return out
+            cancel.check()
+            r = tts.synthesize_segment(text, voice, rate, adir, f"{sid}_{new_id()}")
+            wav = Path(r["audio_path"])
+            try:
+                dst = _content_path(wav)
+                if dst != wav:
+                    wav.replace(dst)
+                    wav = dst
+            except Exception as e:
+                logger.warning("配音内容哈希重命名失败(%s): %s", sid, e)
+            seg = ScriptSegment(
+                id=sid, text=text,
+                audio_path=str(wav.relative_to(project_dir(pid))),
+                audio_duration=r["duration"], subtitle_chunks=r["chunks"],
+                audio_voice=voice, audio_rate=rate,
+            )
+            return idx, text, seg
+        finally:
+            cancel.set_event(None)
+
+    if todo:
+        workers = max(1, min(3, len(todo)))
+        if workers == 1:
+            idx, text, seg = _synth_one(todo[0])
+            out[idx] = seg
+            done_cnt += 1
+            if on_progress:
+                on_progress(done_cnt - 1, total, text)
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = {pool.submit(_synth_one, item): item for item in todo}
+                try:
+                    for fut in concurrent.futures.as_completed(futs):
+                        cancel.check()
+                        idx, text, seg = fut.result()
+                        out[idx] = seg
+                        done_cnt += 1
+                        if on_progress:
+                            on_progress(done_cnt - 1, total, text)
+                except Exception:
+                    for f in futs:
+                        f.cancel()
+                    raise
+
+    result = [s for s in out if s is not None]
+    _cleanup_orphan_audio(pid, result)
+    return result
 
 
 def _cleanup_orphan_audio(pid: str, segs: list[ScriptSegment], force: bool = False) -> None:
@@ -783,8 +1038,8 @@ def _cleanup_orphan_audio(pid: str, segs: list[ScriptSegment], force: bool = Fal
         for f in adir.glob("*.mp3"):
             if f.name not in keep:
                 f.unlink(missing_ok=True)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning("清理孤儿配音文件失败(%s): %s", pid, e)
 
 
 @app.post("/api/projects/{pid}/tts")
@@ -1002,8 +1257,9 @@ def api_add_segment(pid: str, body: dict = None):
 # ----------------------------- 预览帧 -----------------------------
 
 @app.get("/api/projects/{pid}/preview-frame")
-def api_preview_frame(pid: str, t: float = 1.0, seg: str = "", v: int = 0):
-    """合成一帧预览图（片头卡/分镜帧/占位），返回 PNG。"""
+def api_preview_frame(pid: str, t: float = 1.0, seg: str = "", v: int = 0,
+                      asset_id: str = "", at: float | None = None):
+    """合成一帧预览图（指定素材时间点/片头卡/分镜帧/占位），返回 JPEG。"""
     from fastapi.responses import Response
     import io
 
@@ -1011,7 +1267,14 @@ def api_preview_frame(pid: str, t: float = 1.0, seg: str = "", v: int = 0):
     theme = get_theme(proj.theme_id, proj.theme)
     W, H = theme.width, theme.height
     img = None
-    if seg == "__intro__":
+    if asset_id:
+        asset = next((a for a in proj.assets if a.id == asset_id), None)
+        if asset and asset.kind in ("video", "image"):
+            ap = abs_path(pid, asset.path)
+            if ap and ap.exists():
+                ts = max(0.0, float(at if at is not None else t))
+                img = render._extract_preview_frame(ap, asset.kind, ts, 480, 360)
+    elif seg == "__intro__":
         img = render.make_card(theme, theme.intro_title or proj.topic or proj.name,
                                subtitle=theme.intro_sub or "AI 文案 · 智能配音 · 自动剪辑",
                                badge=theme.intro_badge or "AUTO VIDEO", kind="intro")
@@ -1034,13 +1297,15 @@ def api_preview_frame(pid: str, t: float = 1.0, seg: str = "", v: int = 0):
     # 缩放到预览大小
     img.thumbnail((960, 960))
     buf = io.BytesIO()
-    img.convert("RGB").save(buf, format="JPEG", quality=88)
+    img.convert("RGB").save(buf, format="JPEG", quality=86)
     return Response(content=buf.getvalue(), media_type="image/jpeg")
 
 
 # ----------------------------- 渲染任务 -----------------------------
 
 JOBS_MAX = 60  # 内存里最多保留的任务记录数（超出时清理最早结束的）
+RENDER_MAX_CONCURRENCY = max(1, int(os.environ.get("RENDER_MAX_CONCURRENCY", "2") or "2"))
+RENDER_SEMAPHORE = threading.BoundedSemaphore(RENDER_MAX_CONCURRENCY)
 
 
 def _prune_jobs() -> None:
@@ -1072,21 +1337,27 @@ class JobCancelled(Exception):
     """任务被用户取消。"""
 
 
+def _update_job(job: dict, **fields) -> None:
+    """在 JOBS_LOCK 保护下原子更新任务状态字段，避免与 /api/jobs 轮询并发读写冲突。"""
+    with JOBS_LOCK:
+        job.update(fields)
+
+
 def _progress_cb(job: dict):
     def cb(info: dict):
         cancel.check()  # 任务被取消时抛 cancel.Cancelled
-        job["progress"] = info.get("progress", job.get("progress", 0))
-        job["stage"] = info.get("stage", "")
-        job["detail"] = info.get("detail", "")
-        job["logs"] = info.get("log", [])
+        with JOBS_LOCK:
+            job["progress"] = info.get("progress", job.get("progress", 0))
+            job["stage"] = info.get("stage", "")
+            job["detail"] = info.get("detail", "")
+            job["logs"] = info.get("log", [])
     return cb
 
 
 def _start_job(pid: str, target, *args, meta: dict | None = None) -> dict:
     """创建一个后台任务并在线程中执行 target(job, *args)。
 
-    target 负责：把 job["status"] 置为 running，并通过 _progress_cb(job) 上报进度，
-    正常结束时填写 job["result"]；异常时由本函数统一置为 error。
+    受全局 RENDER_SEMAPHORE 并发限流保护，排队期间仍响应取消请求；
     若同项目已有进行中的任务则直接复用。
     """
     with JOBS_LOCK:
@@ -1109,25 +1380,29 @@ def _start_job(pid: str, target, *args, meta: dict | None = None) -> dict:
 
     def runner():
         cancel.set_event(ev)
+        acquired = False
         try:
+            while not acquired:
+                cancel.check()
+                if RENDER_SEMAPHORE.acquire(timeout=0.2):
+                    acquired = True
+                else:
+                    _update_job(job, stage="排队中", detail="等待空闲渲染槽位…")
             cancel.check()
-            job["status"] = "running"
+            _update_job(job, status="running", detail="")
             target(job, *args)
             cancel.check()
-            job["progress"] = 1.0
-            job["stage"] = "完成"
-            job["status"] = "done"
+            _update_job(job, progress=1.0, stage="完成", status="done")
         except (JobCancelled, cancel.Cancelled):
-            job["status"] = "cancelled"
-            job["stage"] = "已取消"
-            job["error"] = None
+            _update_job(job, status="cancelled", stage="已取消", error=None)
         except Exception as e:
             import traceback
-            job["status"] = "error"
-            job["error"] = str(e)
-            job["traceback"] = traceback.format_exc()[-2000:]
-            job["stage"] = "失败"
+            tb = traceback.format_exc()[-2000:]
+            logger.error("后台任务执行失败(%s/%s): %s", job_id, pid, e)
+            _update_job(job, status="error", error=str(e), traceback=tb, stage="失败")
         finally:
+            if acquired:
+                RENDER_SEMAPHORE.release()
             cancel.set_event(None)
             with JOBS_LOCK:
                 job.pop("_cancel_event", None)
@@ -1228,19 +1503,28 @@ def api_storyboard_preview(pid: str, body: dict = None):
     if not visual:
         raise HTTPException(400, "请先上传图片或视频素材")
 
-    mode = (body.get("mode") or "text").strip()
+    mode = (body.get("mode") or "auto").strip()
+    scene = (body.get("scene") or (proj.settings or {}).get("scene") or "").strip()
+    preset = presets.get_preset(scene)
     script_text = (body.get("script") or "").strip()
     topic = (body.get("topic") or "").strip()
     audience = (body.get("audience") or "").strip()
-    tone = (body.get("tone") or "专业、自然、有感染力").strip()
-    duration = max(10, min(300, int(body.get("duration") or 30)))
+    tone = (body.get("tone") or (preset.tone if preset else "专业、自然、有感染力")).strip()
+    duration = max(10, min(300, int(body.get("duration") or (preset.duration if preset else 30))))
     extra = (body.get("extra") or "").strip()
     match_mode = (body.get("match_mode") or "ai_director").strip()
+    default_trans = preset.transition if preset else "natural"
+    effect_cycle = list(preset.effect_cycle) if preset else ["zoom_in", "kenburns", "zoom_out"]
 
+    if mode == "auto":
+        mode = "text" if script_text else "ai"
     if mode == "text" and not script_text:
-        raise HTTPException(400, "请输入或上传文字介绍，或切换到「AI 自动生成」")
+        mode = "ai"
     if mode == "ai" and not topic and not script_text:
-        raise HTTPException(400, "请填写视频主题或要点")
+        # 零输入全自动模式：根据素材画面描述/文件名或项目名自动推导主题
+        hints = [((a.caption or "").strip() or (a.name or "").strip())[:18] for a in visual[:3]]
+        hints = [h for h in hints if h]
+        topic = "、".join(hints) if hints else (proj.topic or proj.name or "精彩实拍视频")
 
     # 1) AI 导演模式：若配置了视觉模型，先补齐尚未识别的画面描述，再由大模型基于画面内容做导演编排
     directed_by_ai = False
@@ -1249,8 +1533,8 @@ def api_storyboard_preview(pid: str, body: dict = None):
             try:
                 _, updated_assets = _describe_assets_batch(pid, force=False)
                 visual = [a for a in updated_assets if a.kind in ("video", "image")]
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("分镜预识别素材失败(%s): %s", pid, e)
         directed = vision.direct_storyboard(
             visual,
             mode=mode,
@@ -1259,6 +1543,7 @@ def api_storyboard_preview(pid: str, body: dict = None):
             tone=tone,
             duration=duration,
             extra=extra,
+            scene=scene,
         )
         if directed and directed.get("shots"):
             by_id = {a.id: a for a in visual}
@@ -1270,8 +1555,8 @@ def api_storyboard_preview(pid: str, body: dict = None):
                     "asset_start": float(sh.get("asset_start") or 0.0),
                     "text": sh["text"],
                     "title": sh.get("title", ""),
-                    "effect": sh.get("effect", "kenburns"),
-                    "transition": sh.get("transition", "fade"),
+                    "effect": sh.get("effect", effect_cycle[0]),
+                    "transition": sh.get("transition", default_trans),
                     "reason": sh.get("reason", ""),
                     "asset_name": a.name,
                     "caption": a.caption or "",
@@ -1287,12 +1572,15 @@ def api_storyboard_preview(pid: str, body: dict = None):
                     fresh.topic = topic
                 fresh.script = script_text
                 fresh.ai_script_source = script_source
+                if preset:
+                    fresh.settings = {**(fresh.settings or {}), "scene": preset.id}
                 save_project(fresh)
             return {
                 "lines": out,
                 "script": script_text,
                 "script_source": script_source,
                 "directed_by_ai": directed_by_ai,
+                "scene": preset.id if preset else "",
             }
 
     # 2) 本地 / 传统模式回退
@@ -1300,12 +1588,13 @@ def api_storyboard_preview(pid: str, body: dict = None):
         gen_topic = topic or script_text[:60]
         gen_extra = extra or (f"参考介绍：{script_text}" if (topic and script_text) else "")
         script_text, script_source = script_gen.generate_script(
-            gen_topic, audience, tone, duration, gen_extra, source="auto"
+            gen_topic, audience, tone, duration, gen_extra, source="auto", scene=scene
         )
     else:
         script_source = (body.get("script_source") or "user").strip()
 
-    sentences = script_gen.split_sentences(script_text)
+    split_max = preset.max_chars if preset else (22 if len(visual) >= 3 else 0)
+    sentences = script_gen.split_sentences(script_text, max_chars=split_max)
     if not sentences:
         raise HTTPException(400, "文案拆句后为空，请检查文字内容")
 
@@ -1323,8 +1612,8 @@ def api_storyboard_preview(pid: str, body: dict = None):
                 "asset_start": float(m.get("asset_start") or 0.0),
                 "text": m["text"],
                 "title": "",
-                "effect": ["zoom_in", "kenburns", "zoom_out"][i % 3],
-                "transition": "fade",
+                "effect": effect_cycle[i % len(effect_cycle)],
+                "transition": default_trans,
                 "reason": m.get("match_reason", ""),
                 "asset_name": a.name,
                 "caption": a.caption or "",
@@ -1349,9 +1638,9 @@ def api_storyboard_preview(pid: str, body: dict = None):
                 "asset_start": start,
                 "text": s,
                 "title": "",
-                "effect": (a.vision_meta or {}).get("suggested_effect") or ["zoom_in", "kenburns", "zoom_out"][i % 3],
-                "transition": "fade",
-                "reason": "按素材顺序分配",
+                "effect": (a.vision_meta or {}).get("suggested_effect") or effect_cycle[i % len(effect_cycle)],
+                "transition": default_trans,
+                "reason": f"按「{preset.name}」节奏编排" if preset else "按素材顺序分配",
                 "asset_name": a.name,
                 "caption": a.caption or "",
                 "kind": a.kind,
@@ -1364,9 +1653,17 @@ def api_storyboard_preview(pid: str, body: dict = None):
             fresh.topic = topic
         fresh.script = script_text
         fresh.ai_script_source = script_source
+        if preset:
+            fresh.settings = {**(fresh.settings or {}), "scene": preset.id}
         save_project(fresh)
 
-    return {"lines": out, "script": script_text, "script_source": script_source, "directed_by_ai": directed_by_ai}
+    return {
+        "lines": out,
+        "script": script_text,
+        "script_source": script_source,
+        "directed_by_ai": directed_by_ai,
+        "scene": preset.id if preset else "",
+    }
 
 
 def _auto_build_prepare(pid: str, body: dict) -> tuple[dict, list[dict], str, int]:
@@ -1378,6 +1675,8 @@ def _auto_build_prepare(pid: str, body: dict) -> tuple[dict, list[dict], str, in
     info = body.get("property") or {}
     is_property = bool((info.get("community") or "").strip())
     orientation = body.get("orientation") or "horizontal"
+    scene = (body.get("scene") or (proj.settings or {}).get("scene") or "").strip()
+    preset = presets.get_preset(scene)
 
     script_lines = body.get("script_lines")
     script_source = (body.get("script_source") or ("user" if script_lines else "local")).strip()
@@ -1418,16 +1717,27 @@ def _auto_build_prepare(pid: str, body: dict) -> tuple[dict, list[dict], str, in
         raw_script = (body.get("script") or proj.script or "").strip()
         if not raw_script:
             topic = (body.get("title") or body.get("topic") or proj.topic or proj.name or "视频介绍").strip()
-            raw_script, script_source = script_gen.generate_script(topic, source="auto")
-        sentences = script_gen.split_sentences(raw_script)
+            raw_script, script_source = script_gen.generate_script(
+                topic,
+                tone=(preset.tone if preset else "专业、自然、有感染力"),
+                duration=(preset.duration if preset else 30),
+                source="auto",
+                scene=scene,
+            )
+        split_max = preset.max_chars if preset else (22 if len(assets) >= 3 else 0)
+        sentences = script_gen.split_sentences(raw_script, max_chars=split_max)
         if not sentences:
             raise HTTPException(400, "请先输入文字介绍或生成文案")
         n_sent, n_vis = len(sentences), len(assets)
+        effect_cycle = list(preset.effect_cycle) if preset else ["zoom_in", "kenburns", "zoom_out"]
+        default_trans = preset.transition if preset else "natural"
         seg_defs = [{
             "asset_id": assets[min(n_vis - 1, int(i * n_vis / n_sent))].id,
             "asset_start": 0.0,
             "text": s,
             "title": "",
+            "effect": effect_cycle[i % len(effect_cycle)],
+            "transition": default_trans,
         } for i, s in enumerate(sentences)]
 
     # 在线素材 b-roll（仅房产模式或显式开启时）
@@ -1439,7 +1749,8 @@ def _auto_build_prepare(pid: str, body: dict) -> tuple[dict, list[dict], str, in
             if broll_assets:
                 broll_defs = [{"asset_id": a.id, "asset_start": 0.0, "text": "周边环境和细节画面也很加分。", "title": ""} for a in broll_assets]
                 seg_defs = [seg_defs[0]] + broll_defs + seg_defs[1:]
-        except Exception:
+        except Exception as e:
+            logger.warning("自动补充 b-roll 素材失败(%s): %s", pid, e)
             broll_assets = []
     broll_added = len(broll_assets)
 
@@ -1451,11 +1762,11 @@ def _auto_build_prepare(pid: str, body: dict) -> tuple[dict, list[dict], str, in
         default_theme = (
             ("estate_vertical" if orientation == "vertical" else "estate_warm")
             if is_property else
-            ("vertical_vlog" if orientation == "vertical" else "tech_dark")
+            (preset.theme_id if preset else ("vertical_vlog" if orientation == "vertical" else "tech_dark"))
         )
         theme_id = body.get("theme_id") or default_theme
         proj.theme_id = theme_id
-        transition = body.get("transition") or "fade"
+        transition = body.get("transition") or (preset.transition if preset else "natural")
 
         if is_property:
             sub_parts = [p for p in (info.get("layout") or "", realestate._norm_area(info.get("area") or "")) if p]
@@ -1480,8 +1791,9 @@ def _auto_build_prepare(pid: str, body: dict) -> tuple[dict, list[dict], str, in
 
         theme_over: dict = {
             "show_avatar": bool(body.get("avatar", False)),
-            "intro": bool(body.get("intro", True)),
-            "outro": bool(body.get("outro", True)),
+            "show_progress": bool(body.get("show_progress", False)),
+            "intro": bool(body.get("intro", False)),
+            "outro": bool(body.get("outro", False)),
             "intro_title": intro_title,
             "intro_sub": intro_sub,
             "intro_badge": intro_badge,
@@ -1490,23 +1802,42 @@ def _auto_build_prepare(pid: str, body: dict) -> tuple[dict, list[dict], str, in
             "watermark": watermark,
             "transition": transition,
         }
+        if body.get("bgm_volume") is not None:
+            theme_over["bgm_volume"] = max(0.0, min(1.0, float(body["bgm_volume"])))
+        elif preset:
+            theme_over["bgm_volume"] = preset.bgm_volume
         if "bgm" in body:
             b = body.get("bgm")
             if b in ("", "none", None):
                 theme_over["bgm"] = "none"
             elif b in ("auto", "random"):
                 theme_over["bgm"] = "random"
-            elif str(b).startswith("output") or abs_path(pid, str(b)) is not None:
+            elif (
+                str(b).startswith("output")
+                or (bgm.BGM_DIR / Path(str(b)).name).exists()
+                or abs_path(pid, str(b)) is not None
+            ):
                 theme_over["bgm"] = b
             else:
                 theme_over["bgm"] = "none"
+        if "avatar_fullscreen" in body:
+            theme_over["avatar_fullscreen"] = bool(body.get("avatar_fullscreen", False))
         proj.theme = {**(proj.theme or {}), **theme_over}
         new_settings = {k: v for k, v in (proj.settings or {}).items() if k not in ("timeline", "variants")}
         if info:
             new_settings["property"] = info
+        if preset:
+            new_settings["scene"] = preset.id
         proj.settings = new_settings
-        proj.avatar = {**(proj.avatar or {}), "enabled": bool(body.get("avatar", False)),
-                       "style": body.get("avatar_style") or "professional"}
+        av_next = {
+            **(proj.avatar or {}),
+            "enabled": bool(body.get("avatar", False)),
+            "style": body.get("avatar_style") or (proj.avatar or {}).get("style") or "professional",
+            "fullscreen": bool(body.get("avatar_fullscreen", (proj.avatar or {}).get("fullscreen", False))),
+        }
+        if "avatar_id" in body:
+            av_next["avatar_id"] = (body.get("avatar_id") or "").strip()
+        proj.avatar = av_next
         save_project(proj)
         return info, seg_defs, script_source, broll_added
 
@@ -1528,7 +1859,7 @@ def _run_auto_build_job(job: dict, pid: str, body: dict, seg_defs: list[dict], s
         seg.asset_id = sd["asset_id"]
         seg.asset_start = float(sd.get("asset_start") or 0.0)
         seg.title = sd.get("title", "")
-        seg.transition = sd.get("transition") or body.get("transition") or "fade"
+        seg.transition = sd.get("transition") or body.get("transition") or "natural"
         seg.effect = sd.get("effect") or ["zoom_in", "kenburns", "zoom_out"][i % 3]
 
     with store.project_lock(pid):
@@ -1587,8 +1918,8 @@ def api_remix(pid: str, body: dict = None):
                 pj = load_project(pid)
                 pj.settings = {**(pj.settings or {}), "variants": res.get("variants", [])}
                 save_project(pj)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.warning("保存混剪版本列表失败(%s): %s", pid, e)
         job["result"] = res
 
     job = _start_job(pid, run_remix)
@@ -1640,6 +1971,80 @@ def api_output(pid: str):
     if not p or not p.exists():
         raise HTTPException(404)
     return FileResponse(p, media_type="video/mp4")
+
+
+@app.get("/api/projects/{pid}/cover")
+def api_cover(pid: str):
+    """下载成片封面图（优先匹配当前成片对应的 cover_*.jpg）。"""
+    proj = _get(pid)
+    out_dir = project_dir(pid) / "output"
+    cand: Path | None = None
+    if proj.output:
+        stem = Path(proj.output).stem
+        if stem.startswith("final_"):
+            p = out_dir / f"cover_{stem[6:]}.jpg"
+            if p.exists():
+                cand = p
+    if cand is None and out_dir.exists():
+        covers = sorted(out_dir.glob("cover_*.jpg"), key=lambda x: x.stat().st_mtime, reverse=True)
+        if covers:
+            cand = covers[0]
+    if cand is None or not cand.exists():
+        raise HTTPException(404, "尚未生成封面图")
+    return FileResponse(cand, media_type="image/jpeg", filename=f"{proj.name or 'video'}_cover.jpg")
+
+
+def _fmt_srt_time(sec: float) -> str:
+    ms = max(0, int(round(float(sec) * 1000)))
+    h, rem = divmod(ms, 3600_000)
+    m, rem = divmod(rem, 60_000)
+    s, ms = divmod(rem, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+@app.get("/api/projects/{pid}/subtitles.srt")
+def api_subtitles_srt(pid: str):
+    """导出与成片时间轴对齐的标准 UTF-8 SRT 字幕文件。"""
+    from fastapi.responses import Response
+    from urllib.parse import quote
+
+    proj = _get(pid)
+    if not proj.segments:
+        raise HTTPException(404, "暂无字幕数据")
+    tl_by_id = {x.get("id"): x for x in ((proj.settings or {}).get("timeline") or []) if isinstance(x, dict)}
+    entries: list[tuple[float, float, str]] = []
+    cursor = 0.0
+    for seg in proj.segments:
+        text = (seg.text or "").strip()
+        if not text:
+            continue
+        st = tl_by_id.get(seg.id)
+        base_t = float(st["start"]) if st and "start" in st else cursor
+        dur = float(seg.audio_duration or (st.get("duration") if st else 0) or script_gen.estimate_duration(text))
+        chunks = seg.subtitle_chunks or []
+        if chunks:
+            for ch in chunks:
+                ctext = str(ch.get("text") or "").strip()
+                if not ctext:
+                    continue
+                c0 = base_t + float(ch.get("start") or 0.0)
+                c1 = max(c0 + 0.15, base_t + float(ch.get("end") or dur))
+                entries.append((c0, c1, ctext))
+        else:
+            entries.append((base_t, max(base_t + 0.3, base_t + dur), text))
+        cursor = max(cursor, base_t + dur + 0.25)
+    if not entries:
+        raise HTTPException(404, "暂无字幕数据")
+    lines: list[str] = []
+    for idx, (t0, t1, txt) in enumerate(entries, 1):
+        lines.append(f"{idx}\n{_fmt_srt_time(t0)} --> {_fmt_srt_time(t1)}\n{txt}\n")
+    srt_body = "\n".join(lines).encode("utf-8")
+    fname = quote(f"{proj.name or 'video'}.srt")
+    return Response(
+        content=srt_body,
+        media_type="application/x-subrip; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{fname}"},
+    )
 
 
 # ----------------------------- 静态页面 -----------------------------

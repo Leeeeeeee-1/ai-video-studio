@@ -40,9 +40,29 @@ def run(cmd: list[str], cwd: str | Path | None = None, timeout: int = 3600) -> s
 
 
 def run_bytes(cmd: list[str], timeout: int = 600) -> tuple[int, bytes, bytes]:
-    """二进制安全执行（用于读取 PCM 等原始字节流）。"""
-    p = subprocess.run(cmd, capture_output=True, timeout=timeout)
-    return p.returncode, p.stdout, p.stderr
+    """二进制安全执行（用于读取 PCM 等原始字节流）。支持任务取消。"""
+    ev = cancel.get_event()
+    if ev is None:
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    deadline = time.monotonic() + timeout if timeout else None
+    while True:
+        try:
+            out, err = proc.communicate(timeout=0.25)
+            return proc.returncode, out, err
+        except subprocess.TimeoutExpired:
+            if ev.is_set():
+                proc.kill()
+                try:
+                    proc.communicate(timeout=2)
+                except Exception:
+                    pass
+                raise cancel.Cancelled("任务已取消")
+            if deadline and time.monotonic() > deadline:
+                proc.kill()
+                proc.communicate()
+                raise subprocess.TimeoutExpired(cmd, timeout)
 
 
 def probe_media(path: Path) -> dict:
