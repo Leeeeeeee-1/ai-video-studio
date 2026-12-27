@@ -173,8 +173,7 @@ def prepare_segments(project: Project, voice: str, rate: str,
 
     def _synth_one(item: tuple[int, dict, str]) -> tuple[int, dict, str]:
         idx, seg_dict, text = item
-        cancel.set_event(cancel_ev)
-        try:
+        with cancel.scoped_event(cancel_ev):
             cancel.check()
             r = tts.synthesize_segment(text, voice, rate, adir, f"{seg_dict['id']}_{int(time.time() * 1000) % 100000}")
             wav = Path(r["audio_path"])
@@ -192,8 +191,6 @@ def prepare_segments(project: Project, voice: str, rate: str,
                 "audio_voice": voice,
                 "audio_rate": rate,
             }, text
-        finally:
-            cancel.set_event(None)
 
     if todo:
         workers = max(1, min(3, len(todo)))
@@ -510,10 +507,24 @@ def _prune_outputs(out_dir: Path, keep: int = 6, protect: set[Path] | None = Non
         pass
 
 
+def validate_target_duration(val) -> float:
+    """校验单镜头显式目标时长：仅允许 0~300 秒有限数值（0 表示跟随配音时长）。"""
+    if val is None or val == "":
+        return 0.0
+    try:
+        d = float(val)
+    except (TypeError, ValueError):
+        raise ValueError(f"镜头时长无效：{val!r}")
+    if not math.isfinite(d) or d < 0.0 or d > 300.0:
+        raise ValueError(f"镜头时长必须在 0~300 秒之间，当前值：{val!r}")
+    return round(d, 3)
+
+
 def _apply_segment_durations(segs: list[dict]) -> None:
     """有文案的镜头时长 = max(留白 + 配音时长 + 留白, 显式目标时长)；无文案镜头沿用原时长（默认 3s）。"""
     for s in segs:
-        explicit_dur = float(s.get("duration") or 0.0)
+        raw_target = s.get("target_duration")
+        explicit_dur = validate_target_duration(raw_target if raw_target not in (None, "", 0, 0.0) else s.get("duration"))
         if str(s.get("text") or "").strip():
             voice_dur = PAD_HEAD + float(s.get("audio_duration") or 2.0) + PAD_TAIL
             s["duration"] = round(max(voice_dur, explicit_dur), 3) if explicit_dur > 0 else round(voice_dur, 3)
@@ -631,8 +642,7 @@ def _render_project_in_work(
 
     def _render_one_seg(task: tuple[int, dict, object, Path, Path | None, float]) -> tuple[int, dict]:
         i, s, asset, clip_path, apath, dur = task
-        cancel.set_event(cancel_ev)
-        try:
+        with cancel.scoped_event(cancel_ev):
             cancel.check()
             amb_wav: Path | None = None
             if asset and apath and apath.exists():
@@ -654,8 +664,6 @@ def _render_project_in_work(
                 "ambient_path": amb_wav,
                 "is_card": False,
             }
-        finally:
-            cancel.set_event(None)
 
     max_workers = max(1, min(4, total_seg, os.cpu_count() or 2))
     seg_clips: list[dict | None] = [None] * total_seg
@@ -817,15 +825,36 @@ def _render_project_in_work(
     _final_compose(clips, xfade_events, avatar_mov, avatar_full, theme, voice_wav,
                    ass_path, work, out_path, total_dur, W, H, FPS, quality, pid,
                    rng=rng, ambient_wav=ambient_wav, scene=scene)
+    # 11) 生成并校验封面（必须先于项目提交；失败时清理本次候选成片并抛错，保留旧成片）
+    try:
+        ss = min(total_dur * 0.35, max(0.2, total_dur - 0.3))
+        rc_cov = run([FF, "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{ss:.2f}", "-i", str(out_path),
+                      "-frames:v", "1", "-vf", "scale=640:-2", str(cover_path)], timeout=120)
+        if rc_cov.returncode != 0 or not cover_path.exists() or cover_path.stat().st_size == 0:
+            raise RuntimeError(f"封面提取失败: {(rc_cov.stderr or '')[-200:]}")
+        from PIL import Image as _PILImage
+        with _PILImage.open(cover_path) as _cim:
+            _cim.verify()
+    except cancel.Cancelled:
+        out_path.unlink(missing_ok=True)
+        cover_path.unlink(missing_ok=True)
+        raise
+    except Exception as e:
+        out_path.unlink(missing_ok=True)
+        cover_path.unlink(missing_ok=True)
+        raise RuntimeError(f"封面生成失败：{e}") from e
+
+    cancel.check()
+
     if prune:
-        protect = {out_path}
+        protect = {out_path, cover_path}
         if save and variant is None and project.output:
             cur = abs_path(pid, project.output)
             if cur and cur.exists():
                 protect.add(cur)
         _prune_outputs(out_dir, keep=6, protect=protect)
 
-    # 11) 写回项目（混剪变体不覆盖项目主成片；锁内重读最新项目，避免覆盖渲染期间的用户编辑）
+    # 12) 写回项目（混剪变体不覆盖项目主成片；锁内重读最新项目，避免覆盖渲染期间的用户编辑）
     if save and variant is None:
         with project_lock(pid):
             fresh = load_project(pid)
@@ -836,20 +865,10 @@ def _render_project_in_work(
             fresh.settings = {**(fresh.settings or {}), "timeline": seg_timeline}
             save_project(fresh)
 
-    # 12) 封面
-    try:
-        ss = min(total_dur * 0.35, max(0.2, total_dur - 0.3))
-        run([FF, "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{ss:.2f}", "-i", str(out_path),
-             "-frames:v", "1", "-vf", "scale=640:-2", str(cover_path)], timeout=120)
-    except cancel.Cancelled:
-        raise
-    except Exception:
-        pass
-
     progress.update(1.0, "完成", f"输出: {out_path.name}")
     return {
         "output": str(out_path),
-        "cover": str(cover_path) if cover_path.exists() else None,
+        "cover": str(cover_path),
         "duration": round(total_dur, 2),
         "resolution": f"{W}x{H}",
         "segments": len(segs),
@@ -859,22 +878,38 @@ def _render_project_in_work(
     }
 
 
+def prune_variant_outputs(pid: str, variants: list[dict], project_output: str | None = None) -> None:
+    """在混剪项目保存成功后清理历史旧输出，严格保护本次全部成功变体与当前主成片。"""
+    out_dir = project_dir(pid) / "output"
+    if not out_dir.exists():
+        return
+    succeeded = [x for x in variants if x.get("output")]
+    protect = {Path(x["output"]) for x in succeeded}
+    if project_output:
+        cur = abs_path(pid, project_output)
+        if cur and cur.exists():
+            protect.add(cur)
+    _prune_outputs(out_dir, keep=max(6, len(succeeded)), protect=protect)
+
+
 def render_variants(project: Project, count: int = 3, quality: str = "fast",
-                    mode: str = "preview", progress: Progress | None = None) -> dict:
-    """批量混剪：同一套文案/配音，随机转场+随机特效+随机 BGM 生成 count 个版本。"""
+                    mode: str = "preview", progress: Progress | None = None,
+                    prune: bool = True) -> dict:
+    """批量混剪：同一套文案/配音，随机转场+随机特效+随机 BGM 生成 count 个版本。
+
+    不提前覆写项目磁盘上的主成片分镜；当 prune=False 时由调用方在项目保存成功后统一清理。
+    """
     progress = progress or Progress()
-    # 先准备一次配音与分镜并写回项目，后续各变体复用（不重复 TTS）
     progress.update(0.02, "准备", "准备文案、配音与分镜")
     voice = project.voice or "zh-CN-XiaoxiaoNeural"
     rate = project.voice_rate or "+0%"
     segs = prepare_segments(project, voice, rate, progress, force_tts=False)
     _apply_segment_durations(segs)
-    _auto_match_segments(segs, project.assets)  # 素材匹配（与主渲染一致）
-    with project_lock(project.id):
-        fresh = load_project(project.id)
-        fresh.segments = [ScriptSegment(**s) for s in segs]
-        save_project(fresh)
-        project = fresh
+    _auto_match_segments(segs, project.assets)
+
+    # 仅在内存候选副本上挂载分镜，避免混剪失败或保存失败污染主成片分镜
+    candidate = project.model_copy(deep=True)
+    candidate.segments = [ScriptSegment(**s) for s in segs]
 
     variants: list[dict] = []
     for v in range(count):
@@ -885,12 +920,11 @@ def render_variants(project: Project, count: int = 3, quality: str = "fast",
                 p.update(0.15 + 0.8 * (base + info.get("progress", 0)) / max(1, count),
                          info.get("stage", ""), f"第 {base + 1}/{count} 版 · {info.get('detail', '')}")
             # 批次渲染期间暂不清理输出目录，防止后生成的版本误删本批次前几个版本（P1-03）
-            r = render_project(project, Progress(cb), quality=quality, mode=mode,
+            r = render_project(candidate, Progress(cb), quality=quality, mode=mode,
                                variant=v, save=False, prune=False)
             variants.append({"index": v, "output": r["output"], "duration": r["duration"],
                              "size": r["size"], "resolution": r["resolution"]})
         except cancel.Cancelled:
-            # 用户取消：不再继续后面的版本，直接向上抛给任务调度器
             raise
         except Exception as e:
             variants.append({"index": v, "error": str(e)[:300]})
@@ -898,20 +932,12 @@ def render_variants(project: Project, count: int = 3, quality: str = "fast",
     succeeded = [x for x in variants if x.get("output")]
     failed = [x for x in variants if x.get("error")]
 
-    # 批次结束后统一清理历史旧文件，并严格保护本批次所有成功输出与当前主成片
-    out_dir = project_dir(project.id) / "output"
-    if out_dir.exists():
-        protect = {Path(x["output"]) for x in succeeded}
-        if project.output:
-            cur = abs_path(project.id, project.output)
-            if cur and cur.exists():
-                protect.add(cur)
-        _prune_outputs(out_dir, keep=max(6, len(succeeded)), protect=protect)
-
-    # 全部失败时显式抛错，让任务状态进入 error 而非假成功 done（P1-02）
     if not succeeded:
         first_err = failed[0]["error"] if failed else "未知错误"
         raise RuntimeError(f"批量混剪全部失败（0/{count} 成功）：{first_err}")
+
+    if prune:
+        prune_variant_outputs(project.id, variants, project.output)
 
     p.update(1.0, "完成", f"已生成 {len(succeeded)}/{count} 个版本")
     return {

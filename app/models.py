@@ -37,6 +37,7 @@ class ScriptSegment(BaseModel):
     asset_id: Optional[str] = None             # 匹配到的素材
     asset_start: float = 0.0                   # 素材入点（秒）
     duration: float = 0.0                      # 本镜时长（秒），默认=口播时长+留白
+    target_duration: float = 0.0               # 显式目标时长（0~300s，0 表示跟随配音时长）
     transition: str = "fade"                   # 转场: fade | fadeblack | slideleft | circleopen | wipeleft | none
     effect: str = "none"                       # 画面效果: none | zoom_in | zoom_out | kenburns
     title: str = ""                            # 屏幕标题（可选）
@@ -101,6 +102,7 @@ class Project(BaseModel):
     settings: dict = Field(default_factory=dict)
     output: Optional[str] = None             # 最终成片相对路径
     output_duration: float = 0.0
+    output_srt: str = ""                     # 已提交成片对应的独立 SRT 字幕快照（编辑草稿不覆盖）
     version: int = 0
 
 

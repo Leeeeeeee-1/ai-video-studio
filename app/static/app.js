@@ -212,6 +212,8 @@
         const a = byId[s.asset_id];
         return {
           asset_id: s.asset_id, asset_start: Number(s.asset_start || 0),
+          duration: Number(s.target_duration || 0),
+          target_duration: Number(s.target_duration || 0),
           text: s.text, title: s.title || "",
           effect: s.effect || "kenburns", transition: s.transition || "natural",
           reason: s.match_reason || "",
@@ -494,7 +496,7 @@
       const eopts = effOpts.map(([val, label]) =>
         `<option value="${val}" ${(ln.effect || "kenburns") === val ? "selected" : ""}>运镜：${label}</option>`
       ).join("");
-      const dur = estLineSec(ln.text);
+      const dur = Math.max(estLineSec(ln.text), Number(ln.target_duration || ln.duration || 0));
       const curAsset = assets.find((a) => a.id === ln.asset_id);
       const isVideo = curAsset && curAsset.kind === "video";
       const maxStart = isVideo ? Math.max(0, Math.floor((Number(curAsset.duration || 0) - 0.5) * 10) / 10) : 0;
@@ -804,7 +806,7 @@
     if ([...sel.options].some((o) => o.value === saved)) sel.value = saved;
   }
 
-  function previewBgm() {
+  async function previewBgm() {
     const val = $("#fBgm")?.value || "auto";
     if (val === "none") return toast("当前选择了「不要音乐」", "");
     const btn = $("#btnPreviewBgm");
@@ -816,7 +818,14 @@
     }
     let url = "";
     const tracks = state.bgmTracks || [];
-    if (val === "auto" || val === "random") {
+    if (val === "auto") {
+      try {
+        const r = await api("GET", `/api/bgm/resolve?track=auto&scene=${encodeURIComponent(state.scene || "")}`);
+        url = r.url || "";
+      } catch (e) {
+        if (tracks.length) url = tracks[0].url;
+      }
+    } else if (val === "random") {
       if (!tracks.length) return toast("暂无内置 BGM 可试听", "err");
       url = tracks[Math.floor(Math.random() * tracks.length)].url;
     } else if (tracks.some((t) => t.name === val)) {

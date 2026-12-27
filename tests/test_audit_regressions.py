@@ -234,10 +234,182 @@ class TestAuditRegressions:
             store.delete_project(proj.id)
 
     def test_p3_01_auto_bgm_is_deterministic_per_scene(self):
-        """P3-01：auto 配乐按场景确定性选曲，区别于 random。"""
+        """P3-01：auto 配乐按场景确定性选曲，区别于 random，且 /api/bgm/resolve 与渲染选曲一致。"""
         tracks = bgm.list_tracks()
         if not tracks:
             pytest.skip("no built-in bgm tracks")
-        t1 = bgm.resolve_track("auto", scene="realestate")
-        t2 = bgm.resolve_track("auto", scene="realestate")
+        t1 = bgm.resolve_track("auto", scene="tech")
+        t2 = bgm.resolve_track("auto", scene="tech")
         assert t1 is not None and t1 == t2
+        client = TestClient(main.app)
+        r = client.get("/api/bgm/resolve?track=auto&scene=tech")
+        assert r.status_code == 200
+        assert r.json()["name"] == t1.name
+
+    def test_draft_edit_preserves_committed_output_srt_and_legacy_compat(self, tmp_path: Path):
+        """编辑草稿清空分镜后，已提交成片的字幕仍可下载（含无 output_srt 的旧项目兼容）。"""
+        proj = store.create_project("test-srt-snapshot")
+        try:
+            img = tmp_path / "s.jpg"
+            Image.new("RGB", (640, 360), (50, 90, 150)).save(img)
+            a = store.probe_and_import(proj.id, img, "s.jpg")
+            proj.assets = [a]
+            store.save_project(proj)
+
+            body = {
+                "script_lines": [{"asset_id": a.id, "text": "已发布的成片字幕。", "duration": 2.5}],
+                "bgm": "none", "quality": "fast", "mode": "preview",
+            }
+            with patch.object(main, "_synthesize_segments", side_effect=_fake_synth_factory(proj.id)):
+                _, seg_defs, src, _, plan = main._auto_build_prepare(proj.id, body)
+                main._run_auto_build_job({"job_id": "j_srt"}, proj.id, body, seg_defs, src, plan)
+
+            # 1) 新项目：修改草稿清空 segments，SRT 仍返回 200 且内容为已发布字幕
+            client = TestClient(main.app)
+            r_patch = client.patch(f"/api/projects/{proj.id}", json={"script": "草稿新文案，还没渲染。"})
+            assert r_patch.status_code == 200
+            assert store.load_project(proj.id).segments == []
+            r_srt = client.get(f"/api/projects/{proj.id}/subtitles.srt")
+            assert r_srt.status_code == 200
+            assert "已发布的成片字幕" in r_srt.text
+
+            # 2) 旧项目兼容：模拟旧项目有 output + segments 但没有 output_srt，首次编辑草稿时自动冻结快照
+            p_legacy = store.load_project(proj.id)
+            p_legacy.output_srt = ""
+            p_legacy.segments = [ScriptSegment(id="seg00", text="旧版项目历史字幕。", audio_duration=1.2)]
+            store.save_project(p_legacy)
+            r_patch2 = client.patch(f"/api/projects/{proj.id}", json={"script": "旧项目再次编辑草稿"})
+            assert r_patch2.status_code == 200
+            r_srt2 = client.get(f"/api/projects/{proj.id}/subtitles.srt")
+            assert r_srt2.status_code == 200
+            assert "旧版项目历史字幕" in r_srt2.text
+        finally:
+            store.delete_project(proj.id)
+
+    def test_single_shot_cancel_preserves_event_and_blocks_late_cancel(self, tmp_path: Path):
+        """单镜头渲染不清空取消事件；提交前取消会中止，进入 committing 后迟到取消返回 409。"""
+        import threading
+        from app import cancel
+
+        ev = threading.Event()
+        cancel.set_event(ev)
+        try:
+            with cancel.scoped_event(ev):
+                pass
+            # 退出 scoped_event 后原事件必须仍在
+            assert cancel.get_event() is ev
+            ev.set()
+            with pytest.raises(cancel.Cancelled):
+                cancel.check()
+        finally:
+            cancel.set_event(None)
+
+        # 测试 committing 状态拒绝迟到取消（HTTP 409）
+        client = TestClient(main.app)
+        jid = "job_commit_guard_test"
+        with main.JOBS_LOCK:
+            main.JOBS[jid] = {"job_id": jid, "status": "running", "committing": True}
+        try:
+            r = client.post(f"/api/jobs/{jid}/cancel")
+            assert r.status_code == 409
+        finally:
+            with main.JOBS_LOCK:
+                main.JOBS.pop(jid, None)
+
+    def test_cover_extraction_failure_aborts_and_cleans_candidate(self, tmp_path: Path):
+        """封面生成失败时必须抛错并清理本次候选成片，不能伪装成功。"""
+        proj = store.create_project("test-cover-fail")
+        try:
+            img = tmp_path / "cf.jpg"
+            Image.new("RGB", (640, 360), (90, 90, 90)).save(img)
+            a = store.probe_and_import(proj.id, img, "cf.jpg")
+            w = store.audio_dir(proj.id) / "c.wav"
+            _make_wav(w, dur=0.5)
+            proj.assets = [a]
+            proj.theme = {"intro": False, "outro": False, "bgm": "none", "show_avatar": False}
+            proj.segments = [ScriptSegment(
+                id="seg00", text="测试封面失败。", audio_path=f"audio/{w.name}",
+                audio_duration=0.5, audio_voice=proj.voice, audio_rate=proj.voice_rate,
+                asset_id=a.id,
+            )]
+            store.save_project(proj)
+
+            orig_run = render.run
+
+            def _fail_cover_run(cmd, *args, **kwargs):
+                if any("cover_" in str(x) for x in cmd):
+                    class _FakeRes:
+                        returncode = 1
+                        stderr = "simulated cover extraction error"
+                    return _FakeRes()
+                return orig_run(cmd, *args, **kwargs)
+
+            with patch.object(render, "run", side_effect=_fail_cover_run):
+                with pytest.raises(RuntimeError, match="封面"):
+                    render.render_project(store.load_project(proj.id), quality="fast", mode="preview")
+
+            out_dir = store.project_dir(proj.id) / "output"
+            assert not list(out_dir.glob("final_*.mp4"))
+            assert store.load_project(proj.id).output is None
+        finally:
+            store.delete_project(proj.id)
+
+    def test_invalid_shot_durations_rejected_with_400(self, tmp_path: Path):
+        """负数、NaN、Inf、超长(>300s)及非数字镜头时长均返回 400。"""
+        proj = store.create_project("test-bad-dur")
+        try:
+            img = tmp_path / "d.jpg"
+            Image.new("RGB", (640, 360), (80, 80, 80)).save(img)
+            a = store.probe_and_import(proj.id, img, "d.jpg")
+            proj.assets = [a]
+            store.save_project(proj)
+
+            client = TestClient(main.app)
+            for bad in (-1, 301, "abc", "nan", "inf"):
+                r = client.post(f"/api/projects/{proj.id}/auto-build", json={
+                    "script_lines": [{"asset_id": a.id, "text": "测试", "duration": bad}],
+                })
+                assert r.status_code == 400, f"expected 400 for duration={bad!r}, got {r.status_code}"
+        finally:
+            store.delete_project(proj.id)
+
+    def test_remix_save_failure_marks_job_error_and_preserves_old_variants(self, tmp_path: Path):
+        """混剪渲染成功但保存项目失败时，任务进入 error 且保留既有混剪记录。"""
+        proj = store.create_project("test-remix-save-fail")
+        try:
+            img = tmp_path / "r.jpg"
+            Image.new("RGB", (640, 360), (70, 120, 160)).save(img)
+            a = store.probe_and_import(proj.id, img, "r.jpg")
+            proj.assets = [a]
+            proj.script = "混剪保存失败测试。"
+            old_variants = [{"index": 0, "output": "/tmp/old_v0.mp4"}]
+            proj.settings = {"variants": old_variants}
+            store.save_project(proj)
+
+            fake_out = store.project_dir(proj.id) / "output" / "final_new_v0.mp4"
+            fake_out.parent.mkdir(parents=True, exist_ok=True)
+            fake_out.write_bytes(b"new-variant")
+
+            with patch.object(render, "render_variants", return_value={
+                "variants": [{"index": 0, "output": str(fake_out)}],
+                "succeeded": 1, "failed": 0, "partial": False,
+            }), patch.object(main, "save_project", side_effect=OSError("disk full")):
+                client = TestClient(main.app)
+                r = client.post(f"/api/projects/{proj.id}/remix", json={"count": 1})
+                assert r.status_code == 200
+                jid = r.json()["job_id"]
+                import time
+                for _ in range(40):
+                    st = client.get(f"/api/jobs/{jid}").json()
+                    if st["status"] in ("done", "error", "cancelled"):
+                        break
+                    time.sleep(0.05)
+                assert st["status"] == "error"
+                assert "disk full" in (st.get("error") or "")
+
+            # 旧混剪版本列表保持不变，且失败批次的新文件已清理
+            assert store.load_project(proj.id).settings.get("variants") == old_variants
+            assert not fake_out.exists()
+        finally:
+            store.delete_project(proj.id)
+

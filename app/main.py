@@ -247,6 +247,14 @@ def api_bgm_list():
     return {"tracks": bgm.list_tracks()}
 
 
+@app.get("/api/bgm/resolve")
+def api_bgm_resolve(track: str = "auto", scene: str = ""):
+    p = bgm.resolve_track(track, scene=scene)
+    if not p:
+        raise HTTPException(404, "暂无内置 BGM")
+    return {"name": p.name, "url": f"/api/bgm/{p.name}"}
+
+
 @app.get("/api/bgm/{name}")
 def api_bgm_file(name: str):
     p = bgm.BGM_DIR / Path(name).name
@@ -594,6 +602,9 @@ def api_update_project(pid: str, req: UpdateProjectRequest):
             proj.segments = new_segs
             _cleanup_orphan_audio(pid, new_segs)
         elif "script" in data and data["script"] != old_script:
+            # 保护历史成片字幕：旧项目首次编辑草稿时，先把已有成片的 SRT 冻结到 output_srt 快照
+            if proj.output and not proj.output_srt and proj.segments:
+                proj.output_srt = _build_srt_text(proj.segments, (proj.settings or {}).get("timeline"))
             # 文案变了：清空既有分镜，等下一次生成/渲染重新拆句
             proj.segments = []
             proj.settings = {k: v for k, v in (proj.settings or {}).items() if k not in ("timeline", "variants")}
@@ -895,6 +906,8 @@ def api_generate_script(pid: str, req: GenerateScriptRequest):
     max_chars = preset.max_chars if preset else 0
     with store.project_lock(pid):
         proj = _get(pid)
+        if proj.output and not proj.output_srt and proj.segments:
+            proj.output_srt = _build_srt_text(proj.segments, (proj.settings or {}).get("timeline"))
         proj.topic = req.topic
         proj.script = text
         proj.ai_script_source = source
@@ -970,8 +983,7 @@ def _synthesize_segments(pid: str, texts: list[str], voice: str, rate: str,
 
     def _synth_one(item: tuple[int, str, str]) -> tuple[int, str, ScriptSegment]:
         idx, sid, text = item
-        cancel.set_event(cancel_ev)
-        try:
+        with cancel.scoped_event(cancel_ev):
             cancel.check()
             r = tts.synthesize_segment(text, voice, rate, adir, f"{sid}_{new_id()}")
             wav = Path(r["audio_path"])
@@ -989,8 +1001,6 @@ def _synthesize_segments(pid: str, texts: list[str], voice: str, rate: str,
                 audio_voice=voice, audio_rate=rate,
             )
             return idx, text, seg
-        finally:
-            cancel.set_event(None)
 
     if todo:
         workers = max(1, min(3, len(todo)))
@@ -1688,10 +1698,18 @@ def _auto_build_prepare(pid: str, body: dict) -> tuple[dict, list[dict], str, in
             aid = ln.get("asset_id")
             if not txt or aid not in by_asset:
                 continue
+            raw_dur = ln.get("target_duration")
+            if raw_dur in (None, "", 0, 0.0):
+                raw_dur = ln.get("duration")
+            try:
+                valid_dur = render.validate_target_duration(raw_dur)
+            except ValueError as e:
+                raise HTTPException(400, str(e))
             seg_defs.append({
                 "asset_id": aid,
                 "asset_start": float(ln.get("asset_start") or 0.0),
-                "duration": float(ln.get("duration") or 0.0),
+                "duration": valid_dur,
+                "target_duration": valid_dur,
                 "text": txt,
                 "title": str(ln.get("title") or "").strip(),
                 "effect": str(ln.get("effect") or "").strip(),
@@ -1872,7 +1890,9 @@ def _run_auto_build_job(job: dict, pid: str, body: dict, seg_defs: list[dict],
     for i, (seg, sd) in enumerate(zip(segs, seg_defs)):
         seg.asset_id = sd["asset_id"]
         seg.asset_start = float(sd.get("asset_start") or 0.0)
-        seg.duration = float(sd.get("duration") or 0.0)
+        td = render.validate_target_duration(sd.get("target_duration") if sd.get("target_duration") not in (None, "", 0, 0.0) else sd.get("duration"))
+        seg.duration = td
+        seg.target_duration = td
         seg.title = sd.get("title", "")
         # P2-02：用户显式指定全局转场时，覆写默认占位值("natural"/"")；仅保留单镜特殊转场
         seg_tr = (sd.get("transition") or "").strip()
@@ -1902,48 +1922,80 @@ def _run_auto_build_job(job: dict, pid: str, body: dict, seg_defs: list[dict],
     candidate.voice_rate = rate
     candidate.ai_script_source = script_source
 
-    # 渲染阶段：把 render_project 的进度映射到 0.20~1.0；save=False 避免渲染中途局部写入
+    # 渲染阶段：把 render_project 的进度映射到 0.20~1.0；save=False, prune=False 避免提交前副作用
     def render_cb(info: dict):
         cb({"progress": 0.20 + 0.80 * float(info.get("progress", 0)),
             "stage": info.get("stage", ""), "detail": info.get("detail", "")})
 
     res = render.render_project(candidate, render.Progress(render_cb),
                                 quality=body.get("quality") or "standard",
-                                mode=body.get("mode") or "full", force_tts=False, save=False)
+                                mode=body.get("mode") or "full", force_tts=False,
+                                save=False, prune=False)
 
-    # 渲染全部成功后，一次性原子写回分镜、文案、主题、时间轴与成片路径，并清理孤儿配音（P1-01）
+    # 提交前最终取消检查：若已收到取消请求，清理本次候选文件并中止；否则锁定提交态拒绝迟到取消
+    try:
+        _enter_commit(job)
+    except cancel.Cancelled:
+        Path(res["output"]).unlink(missing_ok=True)
+        if res.get("cover"):
+            Path(res["cover"]).unlink(missing_ok=True)
+        raise
+
+    # 渲染全部成功后，一次性原子写回分镜、文案、独立字幕快照、主题、时间轴与成片路径
     tl_by_id = {t.get("id"): t for t in (res.get("timeline") or []) if isinstance(t, dict)}
     for s in segs:
         if s.id in tl_by_id and tl_by_id[s.id].get("duration"):
             s.duration = float(tl_by_id[s.id]["duration"])
     out_rel = str(Path(res["output"]).relative_to(project_dir(pid)))
-    with store.project_lock(pid):
-        proj = _get(pid)
-        if plan.get("theme_id"):
-            proj.theme_id = plan["theme_id"]
-        if plan.get("theme_over"):
-            proj.theme = {**(proj.theme or {}), **plan["theme_over"]}
-        if plan.get("avatar"):
-            proj.avatar = plan["avatar"]
-        new_settings = {k: v for k, v in (proj.settings or {}).items() if k not in ("timeline", "variants")}
-        if plan.get("info"):
-            new_settings["property"] = plan["info"]
-        if plan.get("scene"):
-            new_settings["scene"] = plan["scene"]
-        new_settings["timeline"] = res.get("timeline") or []
-        proj.settings = new_settings
-        proj.segments = segs
-        proj.script = "\n".join(s.text for s in segs)
-        proj.voice = voice
-        proj.voice_rate = rate
-        proj.ai_script_source = script_source
-        proj.output = out_rel
-        proj.output_duration = float(res.get("duration") or 0.0)
-        proj.version = (proj.version or 0) + 1
-        save_project(proj)
-        _cleanup_orphan_audio(pid, segs, force=True)
+    srt_snapshot = _build_srt_text(segs, res.get("timeline") or [])
+    try:
+        with store.project_lock(pid):
+            proj = _get(pid)
+            if plan.get("theme_id"):
+                proj.theme_id = plan["theme_id"]
+            if plan.get("theme_over"):
+                proj.theme = {**(proj.theme or {}), **plan["theme_over"]}
+            if plan.get("avatar"):
+                proj.avatar = plan["avatar"]
+            new_settings = {k: v for k, v in (proj.settings or {}).items() if k not in ("timeline", "variants")}
+            if plan.get("info"):
+                new_settings["property"] = plan["info"]
+            if plan.get("scene"):
+                new_settings["scene"] = plan["scene"]
+            new_settings["timeline"] = res.get("timeline") or []
+            proj.settings = new_settings
+            proj.segments = segs
+            proj.script = "\n".join(s.text for s in segs)
+            proj.voice = voice
+            proj.voice_rate = rate
+            proj.ai_script_source = script_source
+            proj.output = out_rel
+            proj.output_duration = float(res.get("duration") or 0.0)
+            proj.output_srt = srt_snapshot
+            proj.version = (proj.version or 0) + 1
+            save_project(proj)
+            _cleanup_orphan_audio(pid, segs, force=True)
+    except Exception:
+        Path(res["output"]).unlink(missing_ok=True)
+        if res.get("cover"):
+            Path(res["cover"]).unlink(missing_ok=True)
+        raise
 
+    # 项目保存成功后再清理历史旧输出
+    protect = {Path(res["output"])}
+    if res.get("cover"):
+        protect.add(Path(res["cover"]))
+    render._prune_outputs(project_dir(pid) / "output", keep=6, protect=protect)
     job["result"] = res
+
+
+def _enter_commit(job: dict) -> None:
+    """在写入最终项目状态前检查取消，并标记 committing 以拒绝迟到取消请求。"""
+    cancel.check()
+    with JOBS_LOCK:
+        if job.get("cancel_requested"):
+            raise cancel.Cancelled("任务已取消")
+        job["committing"] = True
 
 
 @app.post("/api/projects/{pid}/auto-build")
@@ -1973,15 +2025,31 @@ def api_remix(pid: str, body: dict = None):
 
     def run_remix(job: dict):
         res = render.render_variants(load_project(pid), count=count, quality=quality,
-                                     mode=mode, progress=render.Progress(_progress_cb(job)))
-        # 把版本列表持久化到项目，刷新页面后仍可下载
+                                     mode=mode, progress=render.Progress(_progress_cb(job)),
+                                     prune=False)
+        try:
+            _enter_commit(job)
+        except cancel.Cancelled:
+            for v in res.get("variants") or []:
+                if v.get("output"):
+                    Path(v["output"]).unlink(missing_ok=True)
+            raise
+
+        # 严格持久化：若保存失败则向上抛错使任务进入 error，并保留此前已提交的混剪版本
         try:
             with store.project_lock(pid):
                 pj = load_project(pid)
                 pj.settings = {**(pj.settings or {}), "variants": res.get("variants", [])}
                 save_project(pj)
-        except Exception as e:
-            logger.warning("保存混剪版本列表失败(%s): %s", pid, e)
+                main_out = pj.output
+        except Exception:
+            for v in res.get("variants") or []:
+                if v.get("output"):
+                    Path(v["output"]).unlink(missing_ok=True)
+            raise
+
+        # 仅在项目保存成功后才清理历史旧文件
+        render.prune_variant_outputs(pid, res.get("variants", []), main_out)
         job["result"] = res
 
     job = _start_job(pid, run_remix)
@@ -2005,6 +2073,8 @@ def api_job_cancel(job_id: str):
         job = JOBS.get(job_id)
         if not job:
             raise HTTPException(404)
+        if job.get("committing") or job.get("status") in ("done", "error", "cancelled"):
+            raise HTTPException(409, "任务已进入最终提交阶段或已结束，无法取消")
         job["cancel_requested"] = True
         ev = job.get("_cancel_event")
         if ev is not None:
@@ -2064,19 +2134,14 @@ def _fmt_srt_time(sec: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
-@app.get("/api/projects/{pid}/subtitles.srt")
-def api_subtitles_srt(pid: str):
-    """导出与成片时间轴对齐的标准 UTF-8 SRT 字幕文件。"""
-    from fastapi.responses import Response
-    from urllib.parse import quote
-
-    proj = _get(pid)
-    if not proj.segments:
-        raise HTTPException(404, "暂无字幕数据")
-    tl_by_id = {x.get("id"): x for x in ((proj.settings or {}).get("timeline") or []) if isinstance(x, dict)}
+def _build_srt_text(segments: list[ScriptSegment], timeline: list[dict] | None = None) -> str:
+    """根据分镜与时间轴生成标准 UTF-8 SRT 字幕文本。"""
+    if not segments:
+        return ""
+    tl_by_id = {x.get("id"): x for x in (timeline or []) if isinstance(x, dict)}
     entries: list[tuple[float, float, str]] = []
     cursor = 0.0
-    for seg in proj.segments:
+    for seg in segments:
         text = (seg.text or "").strip()
         if not text:
             continue
@@ -2096,14 +2161,28 @@ def api_subtitles_srt(pid: str):
             entries.append((base_t, max(base_t + 0.3, base_t + dur), text))
         cursor = max(cursor, base_t + dur + 0.25)
     if not entries:
-        raise HTTPException(404, "暂无字幕数据")
+        return ""
     lines: list[str] = []
     for idx, (t0, t1, txt) in enumerate(entries, 1):
         lines.append(f"{idx}\n{_fmt_srt_time(t0)} --> {_fmt_srt_time(t1)}\n{txt}\n")
-    srt_body = "\n".join(lines).encode("utf-8")
+    return "\n".join(lines)
+
+
+@app.get("/api/projects/{pid}/subtitles.srt")
+def api_subtitles_srt(pid: str):
+    """导出与已提交成片对齐的标准 UTF-8 SRT 字幕文件（优先使用成片独立快照，编辑草稿不丢失）。"""
+    from fastapi.responses import Response
+    from urllib.parse import quote
+
+    proj = _get(pid)
+    srt_text = (proj.output_srt or "").strip()
+    if not srt_text and proj.segments:
+        srt_text = _build_srt_text(proj.segments, (proj.settings or {}).get("timeline"))
+    if not srt_text:
+        raise HTTPException(404, "暂无字幕数据")
     fname = quote(f"{proj.name or 'video'}.srt")
     return Response(
-        content=srt_body,
+        content=srt_text.encode("utf-8"),
         media_type="application/x-subrip; charset=utf-8",
         headers={"Content-Disposition": f"attachment; filename*=UTF-8''{fname}"},
     )
