@@ -185,8 +185,9 @@ class TestAuditRegressions:
             assert res["failed"] == 0
             client = TestClient(main.app)
             for v in res["variants"]:
-                p = Path(v["output"])
-                assert p.exists(), f"variant file was deleted: {p.name}"
+                assert not Path(v["output"]).is_absolute(), f"Expected relative path, got {v['output']}"
+                p = render.resolve_variant_output(proj.id, v["output"])
+                assert p and p.exists(), f"variant file was deleted: {v['output']}"
                 resp = client.get(f"/api/projects/{proj.id}/variants/{p.name}")
                 assert resp.status_code == 200
         finally:
@@ -667,6 +668,51 @@ class TestAuditRegressions:
             assert segs2[1].transition == "slideleft"
         finally:
             store.delete_project(proj.id)
+
+    def test_migrated_project_rerender_protects_all_ten_legacy_absolute_variants(self, tmp_path: Path):
+        """P1 迁移兼容：项目数据迁移到新目录后（历史 variants 仍存旧机器绝对路径），重新渲染主视频后 10/10 混剪仍可下载。"""
+        proj = store.create_project("test-migrated-10v")
+        try:
+            img = tmp_path / "mig.jpg"
+            Image.new("RGB", (640, 360), (40, 110, 160)).save(img)
+            a = store.probe_and_import(proj.id, img, "mig.jpg")
+            w = store.audio_dir(proj.id) / "mig.wav"
+            _make_wav(w, dur=0.5)
+
+            out_dir = store.project_dir(proj.id) / "output"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            legacy_variants = []
+            for v in range(10):
+                fname = f"final_170000000{v}_v{v}.mp4"
+                # 实际文件位于当前（迁移后）项目 output 目录
+                (out_dir / fname).write_bytes(f"migrated-variant-{v}".encode())
+                # 但 project.json 中记录的是迁移前旧电脑的失效绝对路径
+                legacy_variants.append({
+                    "index": v,
+                    "output": f"/old/machine/backup/projects/{proj.id}/output/{fname}",
+                })
+
+            proj.assets = [a]
+            proj.theme = {"intro": False, "outro": False, "bgm": "none", "show_avatar": False}
+            proj.settings = {"variants": legacy_variants}
+            proj.segments = [ScriptSegment(
+                id="seg00", text="迁移后重新渲染测试。", audio_path=f"audio/{w.name}",
+                audio_duration=0.5, audio_voice=proj.voice, audio_rate=proj.voice_rate,
+                asset_id=a.id,
+            )]
+            store.save_project(proj)
+
+            # 在新目录执行重新渲染主视频（会触发 _prune_outputs）
+            render.render_project(store.load_project(proj.id), quality="fast", mode="preview", save=True)
+
+            client = TestClient(main.app)
+            for v in legacy_variants:
+                fname = Path(v["output"]).name
+                assert (out_dir / fname).exists(), f"Migrated variant deleted after rerender: {fname}"
+                assert client.get(f"/api/projects/{proj.id}/variants/{fname}").status_code == 200
+        finally:
+            store.delete_project(proj.id)
+
 
 
 

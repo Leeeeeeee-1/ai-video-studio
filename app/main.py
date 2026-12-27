@@ -2038,8 +2038,9 @@ def api_remix(pid: str, body: dict = None):
             _enter_commit(job)
         except cancel.Cancelled:
             for v in res.get("variants") or []:
-                if v.get("output"):
-                    Path(v["output"]).unlink(missing_ok=True)
+                vp = render.resolve_variant_output(pid, v.get("output"))
+                if vp:
+                    vp.unlink(missing_ok=True)
             raise
 
         # 严格持久化：若保存失败则向上抛错使任务进入 error，并保留此前已提交的混剪版本
@@ -2051,8 +2052,9 @@ def api_remix(pid: str, body: dict = None):
                 main_out = pj.output
         except Exception:
             for v in res.get("variants") or []:
-                if v.get("output"):
-                    Path(v["output"]).unlink(missing_ok=True)
+                vp = render.resolve_variant_output(pid, v.get("output"))
+                if vp:
+                    vp.unlink(missing_ok=True)
             raise
 
         # 仅在项目保存成功后才清理历史旧文件
@@ -2066,10 +2068,10 @@ def api_remix(pid: str, body: dict = None):
 
 @app.get("/api/projects/{pid}/variants/{name}")
 def api_variant_file(pid: str, name: str):
-    """下载混剪版本（按文件名）。"""
+    """下载混剪版本（按文件名，统一走当前项目 output 目录解析）。"""
     _get(pid)
-    p = project_dir(pid) / "output" / Path(name).name
-    if not p.exists():
+    p = render.resolve_variant_output(pid, name)
+    if not p or not p.exists():
         raise HTTPException(404)
     return FileResponse(p, media_type="video/mp4")
 

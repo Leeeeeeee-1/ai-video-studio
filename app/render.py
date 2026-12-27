@@ -889,6 +889,23 @@ def _render_project_in_work(
     }
 
 
+def resolve_variant_output(pid: str, raw_output: str | Path | None) -> Path | None:
+    """将混剪输出路径（相对路径、文件名或迁移前的历史绝对路径）统一解析到当前项目 output 目录内。"""
+    if not raw_output:
+        return None
+    raw_str = str(raw_output).strip()
+    if not raw_str:
+        return None
+    name = Path(raw_str).name
+    if not name or name in (".", "..") or "/" in name or "\\" in name:
+        return None
+    out_dir = (project_dir(pid) / "output").resolve()
+    cand = (out_dir / name).resolve()
+    if cand.parent != out_dir:
+        return None
+    return cand
+
+
 def collect_protected_outputs(pid: str, project: Project | None = None,
                               extra: set[Path] | None = None) -> set[Path]:
     """收集当前项目正在引用的全部受保护输出文件（主成片、对应封面、全部历史混剪变体及 extra）。"""
@@ -911,9 +928,7 @@ def collect_protected_outputs(pid: str, project: Project | None = None,
                         protect.add(cov)
         for v in (project.settings or {}).get("variants") or []:
             if isinstance(v, dict) and v.get("output"):
-                vp = Path(v["output"])
-                if not vp.is_absolute():
-                    vp = abs_path(pid, str(vp)) or (out_dir / vp.name)
+                vp = resolve_variant_output(pid, v["output"])
                 if vp and vp.exists():
                     protect.add(vp)
     return protect
@@ -924,14 +939,20 @@ def prune_variant_outputs(pid: str, variants: list[dict], project_output: str | 
     out_dir = project_dir(pid) / "output"
     if not out_dir.exists():
         return
-    succeeded = [x for x in variants if x.get("output")]
-    extra = {Path(x["output"]) for x in succeeded}
+    extra: set[Path] = set()
+    succeeded_count = 0
+    for x in variants:
+        if x.get("output"):
+            succeeded_count += 1
+            vp = resolve_variant_output(pid, x["output"])
+            if vp and vp.exists():
+                extra.add(vp)
     if project_output:
         cur = abs_path(pid, project_output)
         if cur and cur.exists():
             extra.add(cur)
     protect = collect_protected_outputs(pid, extra=extra)
-    _prune_outputs(out_dir, keep=max(6, len(succeeded)), protect=protect)
+    _prune_outputs(out_dir, keep=max(6, succeeded_count), protect=protect)
 
 
 def render_variants(project: Project, count: int = 3, quality: str = "fast",
@@ -953,6 +974,7 @@ def render_variants(project: Project, count: int = 3, quality: str = "fast",
     candidate = project.model_copy(deep=True)
     candidate.segments = [ScriptSegment(**s) for s in segs]
 
+    pdir = project_dir(project.id).resolve()
     variants: list[dict] = []
     for v in range(count):
         p = progress
@@ -964,7 +986,12 @@ def render_variants(project: Project, count: int = 3, quality: str = "fast",
             # 批次渲染期间暂不清理输出目录，防止后生成的版本误删本批次前几个版本（P1-03）
             r = render_project(candidate, Progress(cb), quality=quality, mode=mode,
                                variant=v, save=False, prune=False)
-            variants.append({"index": v, "output": r["output"], "duration": r["duration"],
+            out_p = Path(r["output"]).resolve()
+            try:
+                rel_out = str(out_p.relative_to(pdir))
+            except ValueError:
+                rel_out = f"output/{out_p.name}"
+            variants.append({"index": v, "output": rel_out, "duration": r["duration"],
                              "size": r["size"], "resolution": r["resolution"]})
         except cancel.Cancelled:
             raise
