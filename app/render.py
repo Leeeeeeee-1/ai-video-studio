@@ -511,12 +511,14 @@ def _prune_outputs(out_dir: Path, keep: int = 6, protect: set[Path] | None = Non
 
 
 def _apply_segment_durations(segs: list[dict]) -> None:
-    """有文案的镜头时长 = 留白 + 配音时长 + 留白；无文案镜头沿用原时长（默认 3s）。"""
+    """有文案的镜头时长 = max(留白 + 配音时长 + 留白, 显式目标时长)；无文案镜头沿用原时长（默认 3s）。"""
     for s in segs:
+        explicit_dur = float(s.get("duration") or 0.0)
         if str(s.get("text") or "").strip():
-            s["duration"] = round(PAD_HEAD + float(s.get("audio_duration") or 2.0) + PAD_TAIL, 3)
+            voice_dur = PAD_HEAD + float(s.get("audio_duration") or 2.0) + PAD_TAIL
+            s["duration"] = round(max(voice_dur, explicit_dur), 3) if explicit_dur > 0 else round(voice_dur, 3)
         else:
-            s["duration"] = round(float(s.get("duration") or 3.0), 3)
+            s["duration"] = round(explicit_dur if explicit_dur > 0 else 3.0, 3)
 
 
 def _auto_match_segments(segs: list[dict], assets: list) -> set[str]:
@@ -540,7 +542,7 @@ def _auto_match_segments(segs: list[dict], assets: list) -> set[str]:
 def render_project(project: Project, progress: Progress | None = None,
                    quality: str = "standard", mode: str = "full",
                    force_tts: bool = False, variant: int | None = None,
-                   save: bool = True) -> dict:
+                   save: bool = True, prune: bool = True) -> dict:
     """渲染项目成片。
 
     variant 不为 None 时进入“混剪变体”模式：随机转场/随机画面效果/随机 BGM
@@ -568,7 +570,7 @@ def render_project(project: Project, progress: Progress | None = None,
     try:
         return _render_project_in_work(
             project, progress, quality, mode, force_tts, variant, save,
-            theme, avatar_cfg, W, H, FPS, rng, work,
+            theme, avatar_cfg, W, H, FPS, rng, work, prune=prune,
         )
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -578,7 +580,7 @@ def _render_project_in_work(
     project: Project, progress: Progress, quality: str, mode: str,
     force_tts: bool, variant: int | None, save: bool,
     theme: ThemeConfig, avatar_cfg: dict, W: int, H: int, FPS: int,
-    rng: random.Random, work: Path,
+    rng: random.Random, work: Path, prune: bool = True,
 ) -> dict:
     pid = project.id
 
@@ -811,15 +813,17 @@ def _render_project_in_work(
     suffix = f"_v{variant}" if variant is not None else ""
     out_path = out_dir / f"final_{ts}{suffix}.mp4"
     cover_path = out_dir / f"cover_{ts}{suffix}.jpg"
+    scene = (project.settings or {}).get("scene") or ""
     _final_compose(clips, xfade_events, avatar_mov, avatar_full, theme, voice_wav,
                    ass_path, work, out_path, total_dur, W, H, FPS, quality, pid,
-                   rng=rng, ambient_wav=ambient_wav)
-    protect = {out_path}
-    if save and variant is None and project.output:
-        cur = abs_path(pid, project.output)
-        if cur and cur.exists():
-            protect.add(cur)
-    _prune_outputs(out_dir, keep=6, protect=protect)
+                   rng=rng, ambient_wav=ambient_wav, scene=scene)
+    if prune:
+        protect = {out_path}
+        if save and variant is None and project.output:
+            cur = abs_path(pid, project.output)
+            if cur and cur.exists():
+                protect.add(cur)
+        _prune_outputs(out_dir, keep=6, protect=protect)
 
     # 11) 写回项目（混剪变体不覆盖项目主成片；锁内重读最新项目，避免覆盖渲染期间的用户编辑）
     if save and variant is None:
@@ -880,8 +884,9 @@ def render_variants(project: Project, count: int = 3, quality: str = "fast",
             def cb(info: dict, base=v):
                 p.update(0.15 + 0.8 * (base + info.get("progress", 0)) / max(1, count),
                          info.get("stage", ""), f"第 {base + 1}/{count} 版 · {info.get('detail', '')}")
+            # 批次渲染期间暂不清理输出目录，防止后生成的版本误删本批次前几个版本（P1-03）
             r = render_project(project, Progress(cb), quality=quality, mode=mode,
-                               variant=v, save=False)
+                               variant=v, save=False, prune=False)
             variants.append({"index": v, "output": r["output"], "duration": r["duration"],
                              "size": r["size"], "resolution": r["resolution"]})
         except cancel.Cancelled:
@@ -889,8 +894,32 @@ def render_variants(project: Project, count: int = 3, quality: str = "fast",
             raise
         except Exception as e:
             variants.append({"index": v, "error": str(e)[:300]})
-    p.update(1.0, "完成", f"已生成 {len([x for x in variants if x.get('output')])} 个版本")
-    return {"variants": variants}
+
+    succeeded = [x for x in variants if x.get("output")]
+    failed = [x for x in variants if x.get("error")]
+
+    # 批次结束后统一清理历史旧文件，并严格保护本批次所有成功输出与当前主成片
+    out_dir = project_dir(project.id) / "output"
+    if out_dir.exists():
+        protect = {Path(x["output"]) for x in succeeded}
+        if project.output:
+            cur = abs_path(project.id, project.output)
+            if cur and cur.exists():
+                protect.add(cur)
+        _prune_outputs(out_dir, keep=max(6, len(succeeded)), protect=protect)
+
+    # 全部失败时显式抛错，让任务状态进入 error 而非假成功 done（P1-02）
+    if not succeeded:
+        first_err = failed[0]["error"] if failed else "未知错误"
+        raise RuntimeError(f"批量混剪全部失败（0/{count} 成功）：{first_err}")
+
+    p.update(1.0, "完成", f"已生成 {len(succeeded)}/{count} 个版本")
+    return {
+        "variants": variants,
+        "succeeded": len(succeeded),
+        "failed": len(failed),
+        "partial": len(failed) > 0,
+    }
 
 
 def _final_compose(clips: list[dict], xfade_events: list[tuple[int, float, float]],
@@ -898,7 +927,7 @@ def _final_compose(clips: list[dict], xfade_events: list[tuple[int, float, float
                    voice_wav: Path, ass_path: Path, work: Path, out_path: Path,
                    total_dur: float, W: int, H: int, FPS: int, quality: str,
                    pid: str, rng: random.Random | None = None,
-                   ambient_wav: Path | None = None) -> None:
+                   ambient_wav: Path | None = None, scene: str = "") -> None:
     """最终合成：xfade 转场 + 数字人叠加 + 进度条 + ASS 字幕 + 实拍环境音 + 人声闪避混音。"""
     rng = rng or random.Random()
     settings = load_settings()
@@ -917,17 +946,17 @@ def _final_compose(clips: list[dict], xfade_events: list[tuple[int, float, float
     bgm_i = None
     bgm_path = None
     bgm_disabled = (theme.bgm == "none")
-    # 主题里可写项目内路径（bgm/xxx.mp3）、内置曲目名（output001.mp3 / random）或 "none"（显式关闭）
+    # 主题里可写项目内路径（bgm/xxx.mp3）、内置曲目名（output001.mp3 / auto / random）或 "none"（显式关闭）
     if theme.bgm and not bgm_disabled:
         if theme.bgm in ("random", "auto") or theme.bgm.startswith("output"):
-            bgm_path = bgm_lib.resolve_track(theme.bgm, rng=rng)
+            bgm_path = bgm_lib.resolve_track(theme.bgm, rng=rng, scene=scene)
         else:
             bgm_path = abs_path(pid, theme.bgm)
-    # 设置里开启“自动配乐”且未显式关闭 BGM 时，自动从内置曲库选一首
+    # 设置里开启“自动配乐”且未显式关闭 BGM 时，按场景自动从内置曲库选一首
     if not bgm_disabled and not (bgm_path and bgm_path.exists()):
         st = settings.get("bgm", {})
         if st.get("auto"):
-            bgm_path = bgm_lib.resolve_track(st.get("track") or None, rng=rng)
+            bgm_path = bgm_lib.resolve_track(st.get("track") or "auto", rng=rng, scene=scene)
             if bgm_path:
                 theme.bgm_volume = float(st.get("volume", theme.bgm_volume) or theme.bgm_volume)
     if bgm_path and bgm_path.exists():

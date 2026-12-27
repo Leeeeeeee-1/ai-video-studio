@@ -19,8 +19,22 @@ def list_tracks() -> list[dict]:
     return out
 
 
-def resolve_track(track: str | None = None, rng: random.Random | None = None) -> Path | None:
-    """根据曲名解析内置曲目；空或 random 时随机选一首。"""
+# 按场景分配确定性的内置配乐索引，使「自动配乐(auto)」区别于「随机配乐(random)」
+_SCENE_TRACK_INDEX = {
+    "realestate": 0,
+    "vlog": 1,
+    "tech": 2,
+    "social": 3,
+}
+
+
+def resolve_track(track: str | None = None, rng: random.Random | None = None,
+                  scene: str = "") -> Path | None:
+    """根据曲名解析内置曲目：
+    - 具体曲名：返回对应文件
+    - 'auto'：按场景确定性挑选匹配曲目（保证同场景风格一致，区别于 random）
+    - 'random' / 空：随机选一首
+    """
     if not BGM_DIR.exists():
         return None
     files = sorted(BGM_DIR.glob("*.mp3"))
@@ -30,4 +44,7 @@ def resolve_track(track: str | None = None, rng: random.Random | None = None) ->
         p = BGM_DIR / Path(track).name
         if p.exists():
             return p
+    if track == "auto":
+        idx = _SCENE_TRACK_INDEX.get((scene or "").strip().lower(), 0)
+        return files[idx % len(files)]
     return (rng or random).choice(files)

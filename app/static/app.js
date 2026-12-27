@@ -552,6 +552,7 @@
     const lines = $$("#scriptLines .script-line").map((el, i) => ({
       asset_id: ($(".sl-asset-sel", el) || {}).value || state.scriptLines[i]?.asset_id,
       asset_start: Number(($(".sl-start-input", el) || {}).value ?? state.scriptLines[i]?.asset_start ?? 0) || 0,
+      duration: Number(state.scriptLines[i]?.duration || 0) || 0,
       effect: ($(".sl-effect-sel", el) || {}).value || state.scriptLines[i]?.effect || "kenburns",
       transition: state.scriptLines[i]?.transition || "",
       text: ($(".sl-text", el) || {}).value?.trim() || "",
@@ -687,43 +688,62 @@
         if (job.status === "done") {
           state.jobId = null;
           $("#btnCancelJob").classList.add("hidden");
-          const variants = (job.result || {}).variants || [];
-          state.project.settings = { ...(state.project.settings || {}), variants };
-          await finishGenerate(pid);
+          const res = job.result || {};
+          const variants = res.variants || [];
+          const okCount = variants.filter((v) => v && v.output).length;
+          if (!okCount) {
+            const btn = $("#btnGenerate"); btn.disabled = false; btn.textContent = "✅ 确认方案，立即生成视频";
+            $("#progressStage").textContent = "混剪失败";
+            toast("混剪全部失败，未产出可用版本", "err", 6000);
+            return;
+          }
+          await finishGenerate(pid, {
+            variants,
+            partial: Boolean(res.partial),
+            succeeded: okCount,
+            failed: variants.length - okCount,
+          });
           return;
         }
         if (job.status === "error") {
           state.jobId = null;
           $("#btnCancelJob").classList.add("hidden");
+          const btn = $("#btnGenerate"); btn.disabled = false; btn.textContent = "✅ 确认方案，立即生成视频";
+          $("#progressStage").textContent = "混剪失败";
+          $("#progressDetail").textContent = job.error || "未知错误";
           toast("混剪失败：" + (job.error || "未知错误"), "err", 6000);
-          finishGenerate(pid);
           return;
         }
         state.jobTimer = setTimeout(tick, 700);
       } catch (e) {
         state.jobId = null;
         $("#btnCancelJob").classList.add("hidden");
+        const btn = $("#btnGenerate"); btn.disabled = false; btn.textContent = "✅ 确认方案，立即生成视频";
+        $("#progressStage").textContent = "查询状态失败";
         toast(e.message, "err");
-        finishGenerate(pid);
       }
     }
     state.jobTimer = setTimeout(tick, 700);
   }
 
-  async function finishGenerate(pid) {
+  async function finishGenerate(pid, remixInfo = null) {
     if (state.project?.id !== pid) return;
     const btn = $("#btnGenerate"); btn.disabled = false; btn.textContent = "✅ 确认方案，立即生成视频";
-    $("#progressStage").textContent = "✓ 生成完成";
-    const keepVariants = (state.project.settings || {}).variants;
+    $("#progressStage").textContent = remixInfo?.partial ? "⚠ 部分混剪完成" : "✓ 生成完成";
+    // P2-03：始终以服务端最新项目状态为准，绝不把上一次内存里的旧 variants 恢复到新成片
     const updated = await api("GET", `/api/projects/${pid}`);
     if (state.project?.id !== pid) return;
     state.project = updated;
-    if (keepVariants && keepVariants.length) {
-      state.project.settings = { ...(state.project.settings || {}), variants: keepVariants };
+    if (remixInfo && Array.isArray(remixInfo.variants)) {
+      state.project.settings = { ...(state.project.settings || {}), variants: remixInfo.variants };
     }
     renderAssets(); renderResult();
     $("#resultCard").scrollIntoView({ behavior: "smooth", block: "start" });
-    toast("视频已生成", "ok", 3200);
+    if (remixInfo?.partial) {
+      toast(`混剪部分完成：成功 ${remixInfo.succeeded} 版，失败 ${remixInfo.failed} 版`, "err", 4500);
+    } else {
+      toast("视频已生成", "ok", 3200);
+    }
   }
 
   function renderResult() {

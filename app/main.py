@@ -1691,6 +1691,7 @@ def _auto_build_prepare(pid: str, body: dict) -> tuple[dict, list[dict], str, in
             seg_defs.append({
                 "asset_id": aid,
                 "asset_start": float(ln.get("asset_start") or 0.0),
+                "duration": float(ln.get("duration") or 0.0),
                 "text": txt,
                 "title": str(ln.get("title") or "").strip(),
                 "effect": str(ln.get("effect") or "").strip(),
@@ -1734,6 +1735,7 @@ def _auto_build_prepare(pid: str, body: dict) -> tuple[dict, list[dict], str, in
         seg_defs = [{
             "asset_id": assets[min(n_vis - 1, int(i * n_vis / n_sent))].id,
             "asset_start": 0.0,
+            "duration": 0.0,
             "text": s,
             "title": "",
             "effect": effect_cycle[i % len(effect_cycle)],
@@ -1747,103 +1749,113 @@ def _auto_build_prepare(pid: str, body: dict) -> tuple[dict, list[dict], str, in
         try:
             broll_assets = stock.auto_add_broll(pid, [], info, int(stock_cfg.get("auto_broll_count") or 3))
             if broll_assets:
-                broll_defs = [{"asset_id": a.id, "asset_start": 0.0, "text": "周边环境和细节画面也很加分。", "title": ""} for a in broll_assets]
+                broll_defs = [{"asset_id": a.id, "asset_start": 0.0, "duration": 0.0,
+                               "text": "周边环境和细节画面也很加分。", "title": ""} for a in broll_assets]
                 seg_defs = [seg_defs[0]] + broll_defs + seg_defs[1:]
         except Exception as e:
             logger.warning("自动补充 b-roll 素材失败(%s): %s", pid, e)
             broll_assets = []
     broll_added = len(broll_assets)
 
-    with store.project_lock(pid):
-        proj = _get(pid)
-        if broll_assets:
-            proj.assets.extend(broll_assets)
-        # 主题配置
-        default_theme = (
-            ("estate_vertical" if orientation == "vertical" else "estate_warm")
-            if is_property else
-            (preset.theme_id if preset else ("vertical_vlog" if orientation == "vertical" else "tech_dark"))
-        )
-        theme_id = body.get("theme_id") or default_theme
-        proj.theme_id = theme_id
-        transition = body.get("transition") or (preset.transition if preset else "natural")
+    # 仅计算构建计划（不提前覆写磁盘上的旧分镜/时间轴/主题，防止渲染失败破坏旧成片一致性 P1-01）
+    if broll_assets:
+        with store.project_lock(pid):
+            p_broll = _get(pid)
+            p_broll.assets.extend(broll_assets)
+            save_project(p_broll)
 
-        if is_property:
-            sub_parts = [p for p in (info.get("layout") or "", realestate._norm_area(info.get("area") or "")) if p]
-            price_txt = realestate._norm_price(info.get("price") or "")
-            outro_parts = [info.get("community") or "房源实景"]
-            if price_txt:
-                outro_parts.append(f"总价 {price_txt}")
-            outro_parts.append("欢迎预约看房")
-            intro_title = body.get("title") or info.get("community") or proj.name or "房源实景"
-            intro_sub = " · ".join(sub_parts)
-            intro_badge = "房源实景" if orientation != "vertical" else "实景看房"
-            outro_text = " · ".join(outro_parts)
-            outro_cta = f"看房电话 {info['phone']}" if info.get("phone") else "私信预约看房"
-            watermark = info.get("agent") or ""
+    proj = _get(pid)
+    default_theme = (
+        ("estate_vertical" if orientation == "vertical" else "estate_warm")
+        if is_property else
+        (preset.theme_id if preset else ("vertical_vlog" if orientation == "vertical" else "tech_dark"))
+    )
+    theme_id = body.get("theme_id") or default_theme
+    explicit_global_trans = (body.get("transition") or "").strip()
+    transition = explicit_global_trans or (preset.transition if preset else "natural")
+
+    if is_property:
+        sub_parts = [p for p in (info.get("layout") or "", realestate._norm_area(info.get("area") or "")) if p]
+        price_txt = realestate._norm_price(info.get("price") or "")
+        outro_parts = [info.get("community") or "房源实景"]
+        if price_txt:
+            outro_parts.append(f"总价 {price_txt}")
+        outro_parts.append("欢迎预约看房")
+        intro_title = body.get("title") or info.get("community") or proj.name or "房源实景"
+        intro_sub = " · ".join(sub_parts)
+        intro_badge = "房源实景" if orientation != "vertical" else "实景看房"
+        outro_text = " · ".join(outro_parts)
+        outro_cta = f"看房电话 {info['phone']}" if info.get("phone") else "私信预约看房"
+        watermark = info.get("agent") or ""
+    else:
+        intro_title = (body.get("title") or proj.topic or proj.name or "精彩呈现").strip()
+        intro_sub = (body.get("subtitle") or "").strip()
+        intro_badge = (body.get("badge") or "AI VIDEO").strip()
+        outro_text = (body.get("outro_text") or "感谢观看").strip()
+        outro_cta = (body.get("outro_cta") or "点赞 · 收藏 · 关注").strip()
+        watermark = (body.get("watermark") or "").strip()
+
+    theme_over: dict = {
+        "show_avatar": bool(body.get("avatar", False)),
+        "show_progress": bool(body.get("show_progress", False)),
+        "intro": bool(body.get("intro", False)),
+        "outro": bool(body.get("outro", False)),
+        "intro_title": intro_title,
+        "intro_sub": intro_sub,
+        "intro_badge": intro_badge,
+        "outro_text": outro_text,
+        "outro_cta": outro_cta,
+        "watermark": watermark,
+        "transition": transition,
+    }
+    if body.get("bgm_volume") is not None:
+        theme_over["bgm_volume"] = max(0.0, min(1.0, float(body["bgm_volume"])))
+    elif preset:
+        theme_over["bgm_volume"] = preset.bgm_volume
+    if "bgm" in body:
+        b = body.get("bgm")
+        if b in ("", "none", None):
+            theme_over["bgm"] = "none"
+        elif b == "auto":
+            theme_over["bgm"] = "auto"
+        elif b == "random":
+            theme_over["bgm"] = "random"
+        elif (
+            str(b).startswith("output")
+            or (bgm.BGM_DIR / Path(str(b)).name).exists()
+            or abs_path(pid, str(b)) is not None
+        ):
+            theme_over["bgm"] = b
         else:
-            intro_title = (body.get("title") or proj.topic or proj.name or "精彩呈现").strip()
-            intro_sub = (body.get("subtitle") or "").strip()
-            intro_badge = (body.get("badge") or "AI VIDEO").strip()
-            outro_text = (body.get("outro_text") or "感谢观看").strip()
-            outro_cta = (body.get("outro_cta") or "点赞 · 收藏 · 关注").strip()
-            watermark = (body.get("watermark") or "").strip()
+            theme_over["bgm"] = "none"
+    if "avatar_fullscreen" in body:
+        theme_over["avatar_fullscreen"] = bool(body.get("avatar_fullscreen", False))
 
-        theme_over: dict = {
-            "show_avatar": bool(body.get("avatar", False)),
-            "show_progress": bool(body.get("show_progress", False)),
-            "intro": bool(body.get("intro", False)),
-            "outro": bool(body.get("outro", False)),
-            "intro_title": intro_title,
-            "intro_sub": intro_sub,
-            "intro_badge": intro_badge,
-            "outro_text": outro_text,
-            "outro_cta": outro_cta,
-            "watermark": watermark,
-            "transition": transition,
-        }
-        if body.get("bgm_volume") is not None:
-            theme_over["bgm_volume"] = max(0.0, min(1.0, float(body["bgm_volume"])))
-        elif preset:
-            theme_over["bgm_volume"] = preset.bgm_volume
-        if "bgm" in body:
-            b = body.get("bgm")
-            if b in ("", "none", None):
-                theme_over["bgm"] = "none"
-            elif b in ("auto", "random"):
-                theme_over["bgm"] = "random"
-            elif (
-                str(b).startswith("output")
-                or (bgm.BGM_DIR / Path(str(b)).name).exists()
-                or abs_path(pid, str(b)) is not None
-            ):
-                theme_over["bgm"] = b
-            else:
-                theme_over["bgm"] = "none"
-        if "avatar_fullscreen" in body:
-            theme_over["avatar_fullscreen"] = bool(body.get("avatar_fullscreen", False))
-        proj.theme = {**(proj.theme or {}), **theme_over}
-        new_settings = {k: v for k, v in (proj.settings or {}).items() if k not in ("timeline", "variants")}
-        if info:
-            new_settings["property"] = info
-        if preset:
-            new_settings["scene"] = preset.id
-        proj.settings = new_settings
-        av_next = {
-            **(proj.avatar or {}),
-            "enabled": bool(body.get("avatar", False)),
-            "style": body.get("avatar_style") or (proj.avatar or {}).get("style") or "professional",
-            "fullscreen": bool(body.get("avatar_fullscreen", (proj.avatar or {}).get("fullscreen", False))),
-        }
-        if "avatar_id" in body:
-            av_next["avatar_id"] = (body.get("avatar_id") or "").strip()
-        proj.avatar = av_next
-        save_project(proj)
-        return info, seg_defs, script_source, broll_added
+    av_next = {
+        **(proj.avatar or {}),
+        "enabled": bool(body.get("avatar", False)),
+        "style": body.get("avatar_style") or (proj.avatar or {}).get("style") or "professional",
+        "fullscreen": bool(body.get("avatar_fullscreen", (proj.avatar or {}).get("fullscreen", False))),
+    }
+    if "avatar_id" in body:
+        av_next["avatar_id"] = (body.get("avatar_id") or "").strip()
+
+    plan = {
+        "theme_id": theme_id,
+        "theme_over": theme_over,
+        "avatar": av_next,
+        "info": info,
+        "scene": preset.id if preset else scene,
+        "explicit_global_trans": explicit_global_trans,
+        "transition": transition,
+    }
+    return info, seg_defs, script_source, broll_added, plan
 
 
-def _run_auto_build_job(job: dict, pid: str, body: dict, seg_defs: list[dict], script_source: str):
-    """后台执行：逐句 TTS → 写回分镜 → 渲染成片（进度 0.02~0.20 配音，0.20~1.0 渲染）。"""
+def _run_auto_build_job(job: dict, pid: str, body: dict, seg_defs: list[dict],
+                        script_source: str, plan: dict | None = None):
+    """后台执行：逐句 TTS → 内存候选渲染 → 全部成功后原子提交项目（防止失败破坏旧成片/字幕 P1-01）。"""
+    plan = plan or {}
     cb = _progress_cb(job)
     proj0 = _get(pid)
     voice = body.get("voice") or proj0.voice or "zh-CN-XiaoxiaoNeural"
@@ -1855,45 +1867,95 @@ def _run_auto_build_job(job: dict, pid: str, body: dict, seg_defs: list[dict], s
 
     segs = _synthesize_segments(pid, [sd["text"] for sd in seg_defs], voice, rate,
                                 proj0.segments, on_progress=on_progress)
+    explicit_global_trans = plan.get("explicit_global_trans") or (body.get("transition") or "").strip()
+    fallback_trans = plan.get("transition") or explicit_global_trans or "natural"
     for i, (seg, sd) in enumerate(zip(segs, seg_defs)):
         seg.asset_id = sd["asset_id"]
         seg.asset_start = float(sd.get("asset_start") or 0.0)
+        seg.duration = float(sd.get("duration") or 0.0)
         seg.title = sd.get("title", "")
-        seg.transition = sd.get("transition") or body.get("transition") or "natural"
+        # P2-02：用户显式指定全局转场时，覆写默认占位值("natural"/"")；仅保留单镜特殊转场
+        seg_tr = (sd.get("transition") or "").strip()
+        if explicit_global_trans and seg_tr in ("", "natural"):
+            seg.transition = explicit_global_trans
+        else:
+            seg.transition = seg_tr or fallback_trans
         seg.effect = sd.get("effect") or ["zoom_in", "kenburns", "zoom_out"][i % 3]
 
+    # 构造内存候选项目进行渲染（不提前修改磁盘上的旧版本数据）
+    candidate = load_project(pid).model_copy(deep=True)
+    if plan.get("theme_id"):
+        candidate.theme_id = plan["theme_id"]
+    if plan.get("theme_over"):
+        candidate.theme = {**(candidate.theme or {}), **plan["theme_over"]}
+    if plan.get("avatar"):
+        candidate.avatar = plan["avatar"]
+    cand_settings = {k: v for k, v in (candidate.settings or {}).items() if k not in ("timeline", "variants")}
+    if plan.get("info"):
+        cand_settings["property"] = plan["info"]
+    if plan.get("scene"):
+        cand_settings["scene"] = plan["scene"]
+    candidate.settings = cand_settings
+    candidate.segments = segs
+    candidate.script = "\n".join(s.text for s in segs)
+    candidate.voice = voice
+    candidate.voice_rate = rate
+    candidate.ai_script_source = script_source
+
+    # 渲染阶段：把 render_project 的进度映射到 0.20~1.0；save=False 避免渲染中途局部写入
+    def render_cb(info: dict):
+        cb({"progress": 0.20 + 0.80 * float(info.get("progress", 0)),
+            "stage": info.get("stage", ""), "detail": info.get("detail", "")})
+
+    res = render.render_project(candidate, render.Progress(render_cb),
+                                quality=body.get("quality") or "standard",
+                                mode=body.get("mode") or "full", force_tts=False, save=False)
+
+    # 渲染全部成功后，一次性原子写回分镜、文案、主题、时间轴与成片路径，并清理孤儿配音（P1-01）
+    tl_by_id = {t.get("id"): t for t in (res.get("timeline") or []) if isinstance(t, dict)}
+    for s in segs:
+        if s.id in tl_by_id and tl_by_id[s.id].get("duration"):
+            s.duration = float(tl_by_id[s.id]["duration"])
+    out_rel = str(Path(res["output"]).relative_to(project_dir(pid)))
     with store.project_lock(pid):
         proj = _get(pid)
+        if plan.get("theme_id"):
+            proj.theme_id = plan["theme_id"]
+        if plan.get("theme_over"):
+            proj.theme = {**(proj.theme or {}), **plan["theme_over"]}
+        if plan.get("avatar"):
+            proj.avatar = plan["avatar"]
+        new_settings = {k: v for k, v in (proj.settings or {}).items() if k not in ("timeline", "variants")}
+        if plan.get("info"):
+            new_settings["property"] = plan["info"]
+        if plan.get("scene"):
+            new_settings["scene"] = plan["scene"]
+        new_settings["timeline"] = res.get("timeline") or []
+        proj.settings = new_settings
         proj.segments = segs
         proj.script = "\n".join(s.text for s in segs)
         proj.voice = voice
         proj.voice_rate = rate
         proj.ai_script_source = script_source
+        proj.output = out_rel
+        proj.output_duration = float(res.get("duration") or 0.0)
+        proj.version = (proj.version or 0) + 1
         save_project(proj)
         _cleanup_orphan_audio(pid, segs, force=True)
 
-    # 渲染阶段：把 render_project 的进度映射到 0.20~1.0
-    def render_cb(info: dict):
-        cb({"progress": 0.20 + 0.80 * float(info.get("progress", 0)),
-            "stage": info.get("stage", ""), "detail": info.get("detail", "")})
-
-    proj2 = load_project(pid)
-    res = render.render_project(proj2, render.Progress(render_cb),
-                                quality=body.get("quality") or "standard",
-                                mode=body.get("mode") or "full", force_tts=False)
     job["result"] = res
 
 
 @app.post("/api/projects/{pid}/auto-build")
 def api_auto_build(pid: str, body: dict = None):
-    """房产一键生成：同步做文案/主题准备，TTS 与渲染在后台任务中完成，立即返回 job_id。"""
+    """一键生成：同步做文案/主题准备，TTS 与渲染在后台任务中完成，渲染成功后原子提交。"""
     _get(pid)
     existing = _active_job_for(pid)
     if existing:
         return {"job_id": existing["job_id"], "status": existing["status"], "reused": True}
     body = body or {}
-    info, seg_defs, script_source, broll_added = _auto_build_prepare(pid, body)
-    job = _start_job(pid, _run_auto_build_job, pid, body, seg_defs, script_source)
+    info, seg_defs, script_source, broll_added, plan = _auto_build_prepare(pid, body)
+    job = _start_job(pid, _run_auto_build_job, pid, body, seg_defs, script_source, plan)
     job.update({"script_source": script_source, "broll_added": broll_added})
     return job
 
