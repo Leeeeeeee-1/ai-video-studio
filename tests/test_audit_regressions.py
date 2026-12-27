@@ -583,4 +583,90 @@ class TestAuditRegressions:
         finally:
             store.delete_project(proj.id)
 
+    def test_direct_render_protects_all_seven_historical_variants(self, tmp_path: Path):
+        """P1 边界：项目存在 7 个历史混剪版本后，调用 /render 重新渲染主成片，v0~v6 全部仍可 HTTP 200 下载。"""
+        proj = store.create_project("test-render-protect-7v")
+        try:
+            img = tmp_path / "pv.jpg"
+            Image.new("RGB", (640, 360), (50, 110, 140)).save(img)
+            a = store.probe_and_import(proj.id, img, "pv.jpg")
+            w = store.audio_dir(proj.id) / "pv.wav"
+            _make_wav(w, dur=0.5)
+            out_dir = store.project_dir(proj.id) / "output"
+            out_dir.mkdir(parents=True, exist_ok=True)
+
+            variants = []
+            for v in range(7):
+                vf = out_dir / f"final_100000{v}_v{v}.mp4"
+                vf.write_bytes(f"variant-{v}-bytes".encode())
+                variants.append({"index": v, "output": str(vf)})
+
+            proj.assets = [a]
+            proj.theme = {"intro": False, "outro": False, "bgm": "none", "show_avatar": False}
+            proj.settings = {"variants": variants}
+            proj.segments = [ScriptSegment(
+                id="seg00", text="保护历史混剪测试。", audio_path=f"audio/{w.name}",
+                audio_duration=0.5, audio_voice=proj.voice, audio_rate=proj.voice_rate,
+                asset_id=a.id,
+            )]
+            store.save_project(proj)
+
+            # 调用直接渲染主成片路径（带 prune=True）
+            render.render_project(store.load_project(proj.id), quality="fast", mode="preview", save=True)
+
+            client = TestClient(main.app)
+            for v in variants:
+                vp = Path(v["output"])
+                assert vp.exists(), f"Historical variant deleted by /render: {vp.name}"
+                assert client.get(f"/api/projects/{proj.id}/variants/{vp.name}").status_code == 200
+        finally:
+            store.delete_project(proj.id)
+
+    def test_mixed_transitions_preserve_custom_shot_when_global_changes(self, tmp_path: Path):
+        """P2 边界：第一镜继承全局(fade/空)、第二镜独立(slideleft)，改全局为 none 后第一镜变 none、第二镜仍保持 slideleft。"""
+        proj = store.create_project("test-mixed-trans")
+        try:
+            img = tmp_path / "mt.jpg"
+            Image.new("RGB", (640, 360), (70, 90, 130)).save(img)
+            a = store.probe_and_import(proj.id, img, "mt.jpg")
+            proj.assets = [a]
+            proj.theme = {"transition": "fade"}
+            store.save_project(proj)
+
+            # 模拟前端重开项目（第一镜继承全局已被置为 ""，第二镜保留独立 slideleft）
+            body = {
+                "script_lines": [
+                    {"asset_id": a.id, "text": "第一镜继承全局。", "transition": ""},
+                    {"asset_id": a.id, "text": "第二镜独立滑入。", "transition": "slideleft"},
+                ],
+                "transition": "none", "bgm": "none", "quality": "fast", "mode": "preview",
+            }
+            with patch.object(main, "_synthesize_segments", side_effect=_fake_synth_factory(proj.id)):
+                _, sd, src, _, pl = main._auto_build_prepare(proj.id, body)
+                main._run_auto_build_job({"job_id": "j_mt1"}, proj.id, body, sd, src, pl)
+            segs = store.load_project(proj.id).segments
+            assert segs[0].transition == "none"
+            assert segs[1].transition == "slideleft"
+
+            # 再测直接传 ["fade", "slideleft"]（未经过前端置空）同样保留 slideleft
+            p_reset = store.load_project(proj.id)
+            p_reset.theme = {**(p_reset.theme or {}), "transition": "fade"}
+            store.save_project(p_reset)
+            body2 = {
+                "script_lines": [
+                    {"asset_id": a.id, "text": "第一镜旧全局。", "transition": "fade"},
+                    {"asset_id": a.id, "text": "第二镜独立滑入。", "transition": "slideleft"},
+                ],
+                "transition": "none", "bgm": "none", "quality": "fast", "mode": "preview",
+            }
+            with patch.object(main, "_synthesize_segments", side_effect=_fake_synth_factory(proj.id)):
+                _, sd2, src2, _, pl2 = main._auto_build_prepare(proj.id, body2)
+                main._run_auto_build_job({"job_id": "j_mt2"}, proj.id, body2, sd2, src2, pl2)
+            segs2 = store.load_project(proj.id).segments
+            assert segs2[0].transition == "none"
+            assert segs2[1].transition == "slideleft"
+        finally:
+            store.delete_project(proj.id)
+
+
 

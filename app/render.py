@@ -872,11 +872,8 @@ def _render_project_in_work(
             raise
 
     if prune:
-        protect = {out_path, cover_path}
-        if save and variant is None and project.output:
-            cur = abs_path(pid, project.output)
-            if cur and cur.exists():
-                protect.add(cur)
+        fresh_proj = load_project(pid) if (save and variant is None) else project
+        protect = collect_protected_outputs(pid, fresh_proj, extra={out_path, cover_path})
         _prune_outputs(out_dir, keep=6, protect=protect)
 
     progress.update(1.0, "完成", f"输出: {out_path.name}")
@@ -892,17 +889,48 @@ def _render_project_in_work(
     }
 
 
+def collect_protected_outputs(pid: str, project: Project | None = None,
+                              extra: set[Path] | None = None) -> set[Path]:
+    """收集当前项目正在引用的全部受保护输出文件（主成片、对应封面、全部历史混剪变体及 extra）。"""
+    protect: set[Path] = set(extra or set())
+    if project is None:
+        try:
+            project = load_project(pid)
+        except Exception:
+            project = None
+    if project is not None:
+        out_dir = project_dir(pid) / "output"
+        if project.output:
+            cur = abs_path(pid, project.output)
+            if cur and cur.exists():
+                protect.add(cur)
+                stem = cur.stem
+                if stem.startswith("final_"):
+                    cov = out_dir / f"cover_{stem[6:]}.jpg"
+                    if cov.exists():
+                        protect.add(cov)
+        for v in (project.settings or {}).get("variants") or []:
+            if isinstance(v, dict) and v.get("output"):
+                vp = Path(v["output"])
+                if not vp.is_absolute():
+                    vp = abs_path(pid, str(vp)) or (out_dir / vp.name)
+                if vp and vp.exists():
+                    protect.add(vp)
+    return protect
+
+
 def prune_variant_outputs(pid: str, variants: list[dict], project_output: str | None = None) -> None:
-    """在混剪项目保存成功后清理历史旧输出，严格保护本次全部成功变体与当前主成片。"""
+    """在混剪项目保存成功后清理历史旧输出，严格保护本次全部成功变体与当前项目引用文件。"""
     out_dir = project_dir(pid) / "output"
     if not out_dir.exists():
         return
     succeeded = [x for x in variants if x.get("output")]
-    protect = {Path(x["output"]) for x in succeeded}
+    extra = {Path(x["output"]) for x in succeeded}
     if project_output:
         cur = abs_path(pid, project_output)
         if cur and cur.exists():
-            protect.add(cur)
+            extra.add(cur)
+    protect = collect_protected_outputs(pid, extra=extra)
     _prune_outputs(out_dir, keep=max(6, len(succeeded)), protect=protect)
 
 

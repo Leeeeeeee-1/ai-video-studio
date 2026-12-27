@@ -1891,8 +1891,9 @@ def _run_auto_build_job(job: dict, pid: str, body: dict, seg_defs: list[dict],
     fallback_trans = plan.get("transition") or explicit_global_trans or "natural"
     prev_global_trans = ((proj0.theme or {}).get("transition") or "").strip()
     raw_seg_trs = [(sd.get("transition") or "").strip() for sd in seg_defs]
-    non_empty_trs = {t for t in raw_seg_trs if t}
-    all_uniform_tr = len(non_empty_trs) <= 1
+    # 仅当所有镜头均显式携带相同非空转场时，才视为统一旧全局转场；
+    # 若部分镜头为 ""（继承全局）而另一些镜头有独立转场（如 slideleft），必须保留独立转场（P2）
+    all_explicit_uniform = bool(raw_seg_trs) and all(raw_seg_trs) and len(set(raw_seg_trs)) == 1
     for i, (seg, sd) in enumerate(zip(segs, seg_defs)):
         seg.asset_id = sd["asset_id"]
         seg.asset_start = float(sd.get("asset_start") or 0.0)
@@ -1900,10 +1901,8 @@ def _run_auto_build_job(job: dict, pid: str, body: dict, seg_defs: list[dict],
         seg.duration = td
         seg.target_duration = td
         seg.title = sd.get("title", "")
-        # P2-01 / P2-02：用户显式指定全局转场时，覆写空值、natural、旧全局转场或全部一致的统一转场；
-        # 仅当用户对个别镜头做了差异化设置时保留单镜覆盖
         seg_tr = (sd.get("transition") or "").strip()
-        if explicit_global_trans and (all_uniform_tr or seg_tr in ("", "natural", prev_global_trans)):
+        if explicit_global_trans and (all_explicit_uniform or seg_tr in ("", "natural", prev_global_trans)):
             seg.transition = explicit_global_trans
         else:
             seg.transition = seg_tr or fallback_trans
@@ -1988,10 +1987,11 @@ def _run_auto_build_job(job: dict, pid: str, body: dict, seg_defs: list[dict],
             Path(res["cover"]).unlink(missing_ok=True)
         raise
 
-    # 项目保存成功后再清理历史旧输出
-    protect = {Path(res["output"])}
+    # 项目保存成功后再清理历史旧输出（统一保护机制）
+    extra_protect = {Path(res["output"])}
     if res.get("cover"):
-        protect.add(Path(res["cover"]))
+        extra_protect.add(Path(res["cover"]))
+    protect = render.collect_protected_outputs(pid, extra=extra_protect)
     render._prune_outputs(project_dir(pid) / "output", keep=6, protect=protect)
     job["result"] = res
 
