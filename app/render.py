@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import time
 import wave
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Callable
 
 import numpy as np
@@ -186,7 +186,7 @@ def prepare_segments(project: Project, voice: str, rate: str,
             except Exception:
                 pass
             return idx, {
-                "audio_path": str(wav.relative_to(project_dir(project.id))),
+                "audio_path": wav.relative_to(project_dir(project.id)).as_posix(),
                 "audio_duration": r["duration"],
                 "subtitle_chunks": r["chunks"],
                 "audio_voice": voice,
@@ -574,7 +574,7 @@ def _fit_segment_audio_strict(pid: str, seg: dict, usable_sec: float) -> None:
             return
     new_dur = round(min(usable_sec, _wav_duration(dst) or usable_sec), 3)
     scale = (new_dur / old_dur) if old_dur > 0 else 1.0
-    seg["audio_path"] = str(dst.relative_to(project_dir(pid)))
+    seg["audio_path"] = dst.relative_to(project_dir(pid)).as_posix()
     seg["audio_duration"] = new_dur
     if seg.get("subtitle_chunks"):
         new_chunks = []
@@ -946,7 +946,7 @@ def _render_project_in_work(
             with project_lock(pid):
                 fresh = load_project(pid)
                 fresh.segments = seg_models
-                fresh.output = str(out_path.relative_to(project_dir(pid)))
+                fresh.output = out_path.relative_to(project_dir(pid)).as_posix()
                 fresh.output_duration = round(total_dur, 2)
                 fresh.output_srt = srt_snapshot
                 fresh.version = (fresh.version or 0) + 1
@@ -982,7 +982,8 @@ def resolve_variant_output(pid: str, raw_output: str | Path | None) -> Path | No
     raw_str = str(raw_output).strip()
     if not raw_str:
         return None
-    name = Path(raw_str).name
+    # PureWindowsPath 在任意宿主系统上都能识别两种分隔符。只使用文件名。
+    name = PureWindowsPath(raw_str).name
     if not name or name in (".", "..") or "/" in name or "\\" in name:
         return None
     out_dir = (project_dir(pid) / "output").resolve()
@@ -1123,7 +1124,7 @@ def render_variants(project: Project, count: int = 3, quality: str = "fast",
                                variant=v, save=False, prune=False)
             out_p = Path(r["output"]).resolve()
             try:
-                rel_out = str(out_p.relative_to(pdir))
+                rel_out = out_p.relative_to(pdir).as_posix()
             except ValueError:
                 rel_out = f"output/{out_p.name}"
             variants.append({"index": v, "output": rel_out, "duration": r["duration"],

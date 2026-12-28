@@ -11,7 +11,7 @@ import os
 import re
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
@@ -610,7 +610,7 @@ def _synthesize_segments(pid: str, texts: list[str], voice: str, rate: str,
                 dst = _content_path(src)
                 if not dst.exists():
                     dst.write_bytes(src.read_bytes())
-                seg.audio_path = str(dst.relative_to(project_dir(pid)))
+                seg.audio_path = dst.relative_to(project_dir(pid)).as_posix()
             except Exception as e:
                 logger.warning("复用配音去重失败(%s): %s", sid, e)
             out[i] = seg
@@ -637,7 +637,7 @@ def _synthesize_segments(pid: str, texts: list[str], voice: str, rate: str,
                 logger.warning("配音内容哈希重命名失败(%s): %s", sid, e)
             seg = ScriptSegment(
                 id=sid, text=text,
-                audio_path=str(wav.relative_to(project_dir(pid))),
+                audio_path=wav.relative_to(project_dir(pid)).as_posix(),
                 audio_duration=r["duration"], subtitle_chunks=r["chunks"],
                 audio_voice=voice, audio_rate=rate,
             )
@@ -682,7 +682,7 @@ def _cleanup_orphan_audio(pid: str, segs: list[ScriptSegment], force: bool = Fal
         return
     try:
         adir = audio_dir(pid)
-        keep = {Path(s.audio_path).name for s in segs if s.audio_path}
+        keep = {PureWindowsPath(s.audio_path).name for s in segs if s.audio_path}
         for f in adir.glob("*.wav"):
             if f.name not in keep:
                 f.unlink(missing_ok=True)
@@ -744,7 +744,7 @@ async def api_upload_bgm(pid: str, file: UploadFile = File(...)):
     with store.project_lock(pid):
         proj = _get(pid)
         theme = get_theme(proj.theme_id, proj.theme)
-        theme.bgm = str(dst.relative_to(project_dir(pid)))
+        theme.bgm = dst.relative_to(project_dir(pid)).as_posix()
         proj.theme = {**(proj.theme or {}), "bgm": theme.bgm}
         save_project(proj)
     # 清理早期上传的旧 BGM 文件（保留最近 5 个）
@@ -1602,7 +1602,7 @@ def _run_auto_build_job(job: dict, pid: str, body: dict, seg_defs: list[dict],
     for s in segs:
         if s.id in tl_by_id and tl_by_id[s.id].get("duration"):
             s.duration = float(tl_by_id[s.id]["duration"])
-    out_rel = str(Path(res["output"]).relative_to(project_dir(pid)))
+    out_rel = Path(res["output"]).relative_to(project_dir(pid)).as_posix()
     srt_snapshot = _build_srt_text(segs, res.get("timeline") or [])
     try:
         with store.project_lock(pid):
@@ -1773,7 +1773,7 @@ def api_cover(pid: str):
     out_dir = project_dir(pid) / "output"
     cand: Path | None = None
     if proj.output:
-        stem = Path(proj.output).stem
+        stem = PureWindowsPath(proj.output).stem
         if stem.startswith("final_"):
             p = out_dir / f"cover_{stem[6:]}.jpg"
             if p.exists():

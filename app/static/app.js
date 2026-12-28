@@ -777,7 +777,7 @@
       vl.classList.remove("hidden");
       vl.innerHTML = variants.map((x) => `<div class="variant-item">
         <span>版本 ${Number(x.index) + 1}${x.error ? "（失败）" : ""}</span>
-        ${x.error ? `<span class="muted">${esc(x.error)}</span>` : `<a class="btn ghost" href="/api/projects/${p.id}/variants/${esc((x.output || "").split("/").pop())}" download>⬇ 下载</a>`}
+        ${x.error ? `<span class="muted">${esc(x.error)}</span>` : `<a class="btn ghost" href="/api/projects/${p.id}/variants/${encodeURIComponent((x.output || "").split(/[\\/]/).pop())}" download>⬇ 下载</a>`}
       </div>`).join("");
     } else { vl.classList.add("hidden"); vl.innerHTML = ""; }
   }

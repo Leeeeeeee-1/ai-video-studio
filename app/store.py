@@ -64,7 +64,8 @@ def abs_path(pid: str, rel: str | None) -> Path | None:
     if not rel:
         return None
     base = project_dir(pid).resolve()
-    p = Path(rel)
+    # Windows 项目中的素材、配音和成片路径可能使用反斜杠。
+    p = Path(str(rel).replace("\\", "/"))
     resolved = (p if p.is_absolute() else base / p).resolve()
     if not resolved.is_relative_to(base):
         return None
@@ -73,7 +74,7 @@ def abs_path(pid: str, rel: str | None) -> Path | None:
 
 def to_rel(pid: str, p: Path) -> str:
     try:
-        return str(p.resolve().relative_to(project_dir(pid).resolve()))
+        return p.resolve().relative_to(project_dir(pid).resolve()).as_posix()
     except Exception:
         return str(p)
 
