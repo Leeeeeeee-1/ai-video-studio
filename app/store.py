@@ -246,6 +246,19 @@ def probe_and_import(pid: str, src: Path, name: str) -> Asset:
             make_audio_waveform_thumb(dst, tpath)
         if tpath.exists():
             a.thumb = to_rel(pid, tpath)
+            if kind in ("image", "video"):
+                try:
+                    from PIL import Image
+                    from .vision import describe_image_local
+                    with Image.open(tpath) as tim:
+                        vres = describe_image_local(tim, filename=name, kind=kind, duration=a.duration)
+                    if vres:
+                        a.caption = vres.get("caption", "")
+                        a.vision_meta = vres
+                        if vres.get("tags"):
+                            a.tags = list(dict.fromkeys((a.tags or []) + vres["tags"]))
+                except Exception:
+                    pass
     except Exception:
         pass
     # 图片用 PIL 补全宽高

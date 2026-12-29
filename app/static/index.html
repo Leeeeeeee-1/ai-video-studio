@@ -90,6 +90,10 @@
             <input type="file" id="fileInput" multiple accept="image/*,video/*,.heic,.heif" hidden>
           </div>
           <div class="upload-progress hidden" id="uploadProgress"><div class="up-bar"></div><span></span></div>
+          <div class="asset-search-bar">
+            <input id="assetSearchInput" placeholder="🔍 自然语言搜素材（即使文件名是 IMG_0001）：如 客厅 / 夜景 / 美食 / 人物 / 科技">
+            <button class="btn ghost" id="btnClearAssetSearch" type="button">清空</button>
+          </div>
           <div class="asset-grid" id="assetGrid"></div>
           <div class="empty hidden" id="assetEmpty">还没有素材，先拖入几张照片或实拍视频吧</div>
 
@@ -318,7 +322,18 @@
             </label>
             <button class="btn ghost" id="btnPreviewBgm" type="button" title="试听当前选中的背景音乐">▶ 试听BGM</button>
             <button class="btn ghost" id="btnUploadBgm" type="button" title="上传自定义 MP3/WAV 背景音乐">🎵 上传音乐</button>
+            <button class="btn ghost" id="btnSunoPrompt" type="button" title="按当前脚本与场景一键生成 Suno AI 纯音乐提示词">🎼 Suno配乐词</button>
             <input type="file" id="bgmFileInput" accept="audio/*,.mp3,.wav,.m4a,.aac,.flac" hidden>
+            <label class="inline-select" title="一键修复人声闷感/底噪/距离感">人声修音
+              <select id="fVoiceEnhance">
+                <option value="studio" selected>🎙 棚录近麦（推荐）</option>
+                <option value="clarity">✨ 去闷增清晰（救音）</option>
+                <option value="denoise">🔇 强力降噪</option>
+                <option value="warm">📻 播客磁性温暖</option>
+                <option value="raw">原始人声</option>
+              </select>
+            </label>
+            <button class="btn ghost" id="btnDiagnoseAudio" type="button" title="频谱分析人声清晰度与底噪并自动推荐修音预设">🩺 听感诊断</button>
             <label class="inline-select">生成版本
               <select id="fVariants">
                 <option value="1" selected>1 个版本</option>
@@ -350,7 +365,7 @@
       </section>
     </div>
 
-    <!-- 结果播放器 -->
+    <!-- 结果播放器 & 可视化审片台 -->
     <div class="result-card hidden" id="resultCard">
       <div class="result-head">
         <div>
@@ -368,6 +383,33 @@
       </div>
       <div class="video-wrap">
         <video id="resultVideo" controls playsinline preload="metadata"></video>
+        <canvas id="reviewCanvas" class="review-canvas hidden"></canvas>
+      </div>
+      <div class="review-studio" id="reviewStudio">
+        <div class="review-studio-head">
+          <div>
+            <b>🎯 可视化审片台</b>
+            <span class="muted">暂停即记录时间戳；开启框选可直接圈出画面问题元素，自动汇总成修改清单</span>
+          </div>
+          <div class="btn-row" style="margin-top:0">
+            <button class="btn ghost" id="btnToggleReviewBox" type="button">📐 开启画面框选</button>
+            <button class="btn ghost" id="btnCopyReviewList" type="button">📋 复制审片清单</button>
+          </div>
+        </div>
+        <div class="review-input-row">
+          <span class="rn-time" id="reviewCurTime">00:00.0</span>
+          <select id="reviewCategory" style="width:118px">
+            <option value="visual">画面/素材</option>
+            <option value="text">字幕/文案</option>
+            <option value="pacing">节奏/时长</option>
+            <option value="motion">运镜/动效</option>
+            <option value="audio">配音/音乐</option>
+          </select>
+          <input id="reviewComment" placeholder="记录这帧的修改意见（如：此处换代码动效卡 / 字幕字号偏小 / 切镜提前0.5秒）">
+          <button class="btn primary" id="btnAddReviewNote" type="button">➕ 打点记录</button>
+        </div>
+        <div class="muted hidden" id="reviewBoxHint" style="margin-top:6px;font-size:12px"></div>
+        <div class="review-notes-list" id="reviewNotesList"></div>
       </div>
       <div class="variant-list hidden" id="variantList"></div>
     </div>

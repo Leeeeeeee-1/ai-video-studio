@@ -37,10 +37,22 @@ def split_sentences(script: str, max_chars: int = 0) -> list[str]:
     return parts
 
 
+_VARIATION_SEQ = 0
+
+
 def local_generate(topic: str, audience: str = "", tone: str = "专业、自然、有感染力",
-                   duration: int = 30, extra: str = "", scene: str = "") -> str:
-    """本地规则引擎：基于场景蒸馏模板或通用主题模板生成口播脚本。无需联网/密钥。"""
+                   duration: int = 30, extra: str = "", scene: str = "",
+                   variation: int | None = None,
+                   asset_hints: list[str] | None = None) -> str:
+    """本地规则引擎：基于场景蒸馏模板、实拍素材视觉线索与动态轮换种子生成口播脚本（每次重生成自动换钩子与角度）。"""
+    global _VARIATION_SEQ
     from .presets import get_preset
+
+    if variation is None:
+        v_idx = _VARIATION_SEQ
+        _VARIATION_SEQ += 1
+    else:
+        v_idx = int(variation)
 
     t = (topic or "视频创作").strip()
     aud = (audience or "观众").strip()
@@ -54,7 +66,6 @@ def local_generate(topic: str, audience: str = "", tone: str = "专业、自然�
         bodies = [b.format(t=t, aud=aud, sec=sec) for b in preset.local_bodies]
         closings = [c.format(t=t, aud=aud, sec=sec) for c in preset.local_closings]
     else:
-        # 按 4~5 字/秒估算句数
         sentence_count = max(4, min(12, round(sec / 4.2)))
         hooks = [
             f"你有没有想过，{t}其实比想象中简单得多？",
@@ -76,22 +87,30 @@ def local_generate(topic: str, audience: str = "", tone: str = "专业、自然�
             f"关注我，带你用更简单的方式掌握{t}。",
         ]
 
-    lines = [hooks[sentence_count % len(hooks)]]
+    # 融合已上传素材的真实画面线索（如房间名/视觉描述），使离线文案也能贴合画面声画同步
+    clean_hints = [str(h).strip() for h in (asset_hints or []) if str(h).strip()]
+    grounded_bodies: list[str] = []
+    for h in clean_hints[:4]:
+        h_short = re.sub(r"（.*?）|\(.*?\)", "", h).strip()[:18]
+        if h_short:
+            grounded_bodies.append(f"看这处{h_short}，实拍细节和整体质感一眼就能感受到。")
+
+    lines = [hooks[(sentence_count + v_idx) % len(hooks)]]
     body_n = max(1, sentence_count - 2)
-    # 轮转选取正文句
+    merged_pool = grounded_bodies + [bodies[(i + v_idx) % len(bodies)] for i in range(len(bodies))]
     for i in range(body_n):
-        lines.append(bodies[i % len(bodies)])
-    lines.append(closings[sentence_count % len(closings)])
+        lines.append(merged_pool[i % len(merged_pool)])
+    lines.append(closings[(sentence_count + v_idx) % len(closings)])
     if extra.strip():
         lines.insert(1, extra.strip())
-    if not preset and tone and "轻松" in tone:
+    if not preset and tone and "轻松" in tone and v_idx % 2 == 0:
         lines[0] = f"嘿，今天聊聊{t}，真的没你想的那么难！"
     return "\n".join(lines)
 
 
 def llm_generate(topic: str, audience: str = "", tone: str = "专业、自然、有感染力",
                  duration: int = 30, extra: str = "", override: dict | None = None,
-                 scene: str = "") -> str | None:
+                 scene: str = "", asset_hints: list[str] | None = None) -> str | None:
     """通过统一 LLM 接入层（多厂商/本地 Ollama）生成口播文案；未配置返回 None。"""
     from . import providers
     from .presets import get_preset
@@ -102,11 +121,16 @@ def llm_generate(topic: str, audience: str = "", tone: str = "专业、自然、
         f"\n{preset.director_rules}\n每行严格控制在 {preset.max_chars} 字以内，确保镜头切换节奏紧凑。\n"
         if preset else ""
     )
+    hints_block = ""
+    clean_hints = [str(h).strip() for h in (asset_hints or []) if str(h).strip()][:8]
+    if clean_hints:
+        hints_block = "当前已上传实拍素材画面内容：\n" + "\n".join(f"- {h}" for h in clean_hints) + "\n请让口播文案紧扣这些真实画面。\n"
     prompt = (
         f"请为以下主题写一段短视频口播文案：\n"
         f"主题：{topic}\n目标受众：{audience or '大众'}\n风格：{tone}\n"
         f"目标时长：约{duration}秒（中文语速约每秒4~5字，约{duration * 4}字）\n"
         + (f"补充要求：{extra}\n" if extra else "")
+        + hints_block
         + scene_block
         + "要求：每句独立成行，句子简短口语化，前1.3秒直接出强钩子，有核心内容与结尾互动引导，不要序号、标题和任何标记。"
     )
@@ -179,16 +203,16 @@ def llm_rewrite_property(info: dict, base_lines: list[str], override: dict | Non
 
 def generate_script(topic: str, audience: str = "", tone: str = "专业、自然、有感染力",
                     duration: int = 30, extra: str = "", source: str = "auto",
-                    scene: str = "") -> tuple[str, str]:
+                    scene: str = "", asset_hints: list[str] | None = None) -> tuple[str, str]:
     """返回 (文案, 来源 local|llm)。"""
     if source in ("auto", "llm"):
-        t = llm_generate(topic, audience, tone, duration, extra, scene=scene)
+        t = llm_generate(topic, audience, tone, duration, extra, scene=scene, asset_hints=asset_hints)
         if t:
             return t, "llm"
         if source == "llm":
             # 显式要求 llm 但不可用 → 回退本地并标注
-            return local_generate(topic, audience, tone, duration, extra, scene=scene), "local(fallback)"
-    return local_generate(topic, audience, tone, duration, extra, scene=scene), "local"
+            return local_generate(topic, audience, tone, duration, extra, scene=scene, asset_hints=asset_hints), "local(fallback)"
+    return local_generate(topic, audience, tone, duration, extra, scene=scene, asset_hints=asset_hints), "local"
 
 
 def estimate_duration(text: str) -> float:

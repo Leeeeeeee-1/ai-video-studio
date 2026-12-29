@@ -229,4 +229,8 @@ def auto_tag_asset(asset) -> list[str]:
         tags.append("音频")
     if asset.duration > 20:
         tags.append("长素材")
-    return tags
+    vm_tags = (getattr(asset, "vision_meta", None) or {}).get("tags") or []
+    for vt in vm_tags:
+        if vt and vt not in tags:
+            tags.append(vt)
+    return list(dict.fromkeys(tags))

@@ -79,20 +79,193 @@ def _parse_json_obj(text: str) -> dict | None:
         return None
 
 
+def describe_image_local(
+    im: Image.Image,
+    filename: str = "",
+    kind: str = "image",
+    duration: float = 0.0,
+) -> dict:
+    """零云端依赖的本地计算机视觉画面理解引擎（NumPy + Pillow）：
+    基于色彩分布、空间上下分区（天空/地面）、肤色先验、中心/边缘锐度比（景深特写）与亮度对比度，
+    为 IMG_xxxx 等无语义命名的实拍素材生成准确的中文画面描述、语义标签、氛围与推荐运镜。
+    """
+    import numpy as np
+
+    rgb = im.convert("RGB").resize((128, 128), Image.BILINEAR)
+    arr = np.asarray(rgb, dtype=np.float32)
+    r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+    max_c = np.maximum(np.maximum(r, g), b)
+    min_c = np.minimum(np.minimum(r, g), b)
+    sat = (max_c - min_c) / (max_c + 1.0)
+    warm = (r - b) / 255.0
+
+    mean_lum = float(lum.mean())
+    mean_sat = float(sat.mean())
+    mean_warm = float(warm.mean())
+
+    # 梯度锐度与中心景深比（中心主体锐度 vs 四周背景锐度）
+    gx = np.abs(np.diff(lum, axis=1, prepend=lum[:, :1]))
+    gy = np.abs(np.diff(lum, axis=0, prepend=lum[:1, :]))
+    grad = gx + gy
+    center_grad = float(grad[32:96, 32:96].mean())
+    border_mask = np.ones((128, 128), dtype=bool)
+    border_mask[28:100, 28:100] = False
+    border_grad = float(grad[border_mask].mean())
+    border_std = float(lum[border_mask].std())
+    center_std = float(lum[32:96, 32:96].std())
+    center_focus = center_grad / (border_grad + 1.5)
+
+    # 1) 上部天空蓝青检测 & 自然绿植检测
+    top_r, top_g, top_b, top_lum = r[:44, :], g[:44, :], b[:44, :], lum[:44, :]
+    sky_mask = (top_b > top_r + 14) & (top_b >= top_g - 8) & (top_lum > 90)
+    sky_ratio = float(sky_mask.mean())
+    green_mask = (g > r + 10) & (g > b + 12) & (lum > 35)
+    green_ratio = float(green_mask.mean())
+
+    # 2) 中上部人像肤色区域检测
+    c_r, c_g, c_b = r[16:104, 24:104], g[16:104, 24:104], b[16:104, 24:104]
+    skin_mask = (
+        (c_r > 80) & (c_g > 40) & (c_b > 25)
+        & (c_r > c_g + 10) & (c_r > c_b + 18)
+        & (c_r - np.minimum(c_g, c_b) > 18)
+        & (c_b < 210)
+    )
+    skin_ratio = float(skin_mask.mean())
+
+    tags: list[str] = []
+    mood = "自然"
+    eff = "kenburns"
+    subject_desc = "实拍画面"
+
+    # 文件名自带房间/场景线索优先融合
+    stem = Path(filename or "").stem.lower()
+    from .realestate import ROOM_RULES
+    detected_room = ""
+    for room, kws in ROOM_RULES:
+        if any(k.lower() in stem for k in kws):
+            detected_room = room
+            tags.append(room)
+            break
+
+    if detected_room:
+        light_adj = "采光通透、明亮开阔" if mean_lum >= 125 else ("暖光温馨" if mean_warm > 0.04 else "整洁大方")
+        subject_desc = f"{light_adj}的{detected_room}空间实景"
+        tags.extend(["房产", "室内"])
+        mood = "温馨" if mean_warm >= 0 else "高级"
+        eff = "kenburns"
+    elif sky_ratio >= 0.22 or green_ratio >= 0.16:
+        tags.extend(["风景", "户外"])
+        if sky_ratio >= 0.22 and green_ratio >= 0.12:
+            subject_desc = "蓝天与自然绿意交融的户外风景画面"
+        elif sky_ratio >= 0.22:
+            subject_desc = "视野开阔的晴朗天空与户外远景画面"
+        else:
+            subject_desc = "绿意盎然的自然生态户外实拍画面"
+        mood = "自然"
+        eff = "kenburns"
+    elif mean_lum < 78.0:
+        blue_tech = float(((b > r + 14) & (lum > 28)).mean())
+        if blue_tech >= 0.12 or (center_focus >= 1.35 and mean_warm < 0.02):
+            tags.extend(["科技", "产品", "演示"])
+            subject_desc = "深色调高对比度的科技数码或屏幕演示画面"
+            mood = "科技"
+            eff = "zoom_in"
+        else:
+            tags.extend(["城市"])
+            subject_desc = "光影层次丰富的暗调城市夜景氛围画面"
+            mood = "高级"
+            eff = "kenburns"
+    elif center_focus >= 1.45 or (border_std < 18.0 and center_std > 26.0):
+        if mean_warm > 0.11 and mean_sat > 0.34:
+            tags.extend(["美食", "特写"])
+            subject_desc = "色泽饱满诱人的美食佳肴近景特写画面"
+            mood = "温馨"
+            eff = "zoom_in"
+        elif skin_ratio >= 0.18:
+            tags.extend(["人物", "特写"])
+            subject_desc = "主体清晰突出的人物近景出镜特写画面"
+            mood = "活力"
+            eff = "zoom_in"
+        else:
+            tags.extend(["产品", "特写"])
+            subject_desc = "背景虚化干净、主体质感突出的产品细节特写"
+            mood = "高级"
+            eff = "zoom_out"
+    elif skin_ratio >= 0.16 and mean_sat > 0.22:
+        tags.extend(["人物"])
+        subject_desc = "自然生动的人物日常实拍画面"
+        mood = "活力"
+        eff = "zoom_in"
+    elif mean_warm > 0.025 and mean_lum >= 85.0:
+        if mean_sat > 0.38 and mean_warm > 0.14:
+            tags.extend(["美食", "室内"])
+            subject_desc = "暖色调高饱和的生活美食或好物实拍画面"
+        else:
+            tags.extend(["室内"])
+            subject_desc = "光线柔和通透的温馨室内空间实景画面"
+        mood = "温馨"
+        eff = "kenburns"
+    else:
+        tags.extend(["城市" if mean_warm <= 0.0 else "室内"])
+        light_tag = "明快清晰" if mean_lum >= 135 else "层次均衡"
+        subject_desc = f"{light_tag}的{'动态视频' if kind == 'video' else '实拍镜头'}画面"
+        mood = "高级"
+        eff = "kenburns"
+
+    if kind == "video" and duration >= 4.0:
+        subject_desc += f"（视频时长 {duration:.1f} 秒）"
+    dedup_tags = list(dict.fromkeys(tags))[:6]
+    return {
+        "caption": subject_desc,
+        "tags": dedup_tags,
+        "mood": mood,
+        "suggested_effect": eff,
+        "source": "local_cv",
+    }
+
+
+def describe_asset_local(path: Path, kind: str, duration: float = 0.0, filename: str = "") -> dict | None:
+    """对本地图片或视频关键帧执行零 API 视觉理解，返回 {caption, tags, mood, suggested_effect, source}。"""
+    if kind not in ("image", "video") or not path or not path.exists():
+        return None
+    fname = filename or path.name
+    try:
+        if kind == "image":
+            with Image.open(path) as im:
+                return describe_image_local(im, filename=fname, kind=kind, duration=duration)
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / "kf.jpg"
+            t = max(0.0, float(duration or 0.0) * 0.35)
+            r = run([
+                FF, "-hide_banner", "-loglevel", "error", "-y",
+                "-ss", f"{t:.2f}", "-i", str(path), "-frames:v", "1",
+                "-vf", "scale=320:-2", str(fp),
+            ], timeout=45)
+            if r.returncode == 0 and fp.exists() and fp.stat().st_size > 0:
+                with Image.open(fp) as im:
+                    return describe_image_local(im, filename=fname, kind=kind, duration=duration)
+    except Exception as e:
+        logger.debug("本地视觉特征识别跳过(%s): %s", path.name, e)
+    return None
+
+
 def describe_asset(path: Path, kind: str, duration: float = 0.0,
-                   override: dict | None = None) -> dict | None:
-    """调用视觉 API 识别单个图片/视频的画面内容。未配置视觉模型或失败返回 None。"""
+                   override: dict | None = None,
+                   allow_local_fallback: bool = False,
+                   filename: str = "") -> dict | None:
+    """识别单个图片/视频画面内容：优先多模态云端视觉模型；未配置或异常时可选无缝回退本地 CV 引擎。"""
     if kind not in ("image", "video") or not path or not path.exists():
         return None
     if not providers.is_vision_ready(override):
-        return None
+        return describe_asset_local(path, kind, duration, filename=filename) if allow_local_fallback else None
     try:
         if kind == "image":
             frames = [_encode_image_b64(path, max_side=768)]
         else:
             frames = _extract_video_frames_b64(path, duration, count=3)
         if not frames:
-            return None
+            return describe_asset_local(path, kind, duration, filename=filename) if allow_local_fallback else None
         prompt = (
             f"这是用户上传用于短视频剪辑的{'多帧视频关键画面' if kind == 'video' else '图片素材'}。"
             "请准确客观地描述画面内容，仅输出严格 JSON（不要其他文字）：\n"
@@ -109,7 +282,9 @@ def describe_asset(path: Path, kind: str, duration: float = 0.0,
         data = _parse_json_obj(raw)
         if not data:
             caption = providers.strip_markdown(raw)[:80]
-            return {"caption": caption, "tags": [], "mood": "", "suggested_effect": "kenburns"} if caption else None
+            if caption:
+                return {"caption": caption, "tags": [], "mood": "", "suggested_effect": "kenburns", "source": "cloud_vlm"}
+            return describe_asset_local(path, kind, duration, filename=filename) if allow_local_fallback else None
         caption = str(data.get("caption") or "").strip()[:120]
         tags = [str(t).strip() for t in (data.get("tags") or []) if str(t).strip()][:8]
         mood = str(data.get("mood") or "").strip()[:20]
@@ -117,11 +292,11 @@ def describe_asset(path: Path, kind: str, duration: float = 0.0,
         if eff not in VALID_EFFECTS:
             eff = "kenburns"
         if not caption:
-            return None
-        return {"caption": caption, "tags": tags, "mood": mood, "suggested_effect": eff}
+            return describe_asset_local(path, kind, duration, filename=filename) if allow_local_fallback else None
+        return {"caption": caption, "tags": tags, "mood": mood, "suggested_effect": eff, "source": "cloud_vlm"}
     except Exception as e:
         logger.warning("视觉识别失败(%s): %s", path.name, e)
-        return None
+        return describe_asset_local(path, kind, duration, filename=filename) if allow_local_fallback else None
 
 
 def direct_storyboard(
@@ -196,13 +371,18 @@ def direct_storyboard(
         default_source = "llm"
 
     prompt = (
-        f"可用素材库（共 {len(asset_catalog)} 个）：\n{catalog_json}\n\n"
+        f"可用实拍素材库（共 {len(asset_catalog)} 个）：\n{catalog_json}\n\n"
+        "可选代码动效镜头（仅在需要展示核心数据/流程步骤/方案对比/高能金句时点缀使用，实拍佐证事实仍以用户素材为主）：\n"
+        "- mg:metric（数据指标卡，适合含具体数字/百分比/面积的句子）\n"
+        "- mg:steps（步骤流程图，适合拆解 2~4 步流程/原理的句子）\n"
+        "- mg:compare（双栏对比卡，适合前后对比/痛点对比的句子）\n"
+        "- mg:quote（高亮金句卡，适合强观点总结句）\n\n"
         f"{task_prompt}\n"
         "请只输出严格合法的 JSON（不要 markdown 说明）：\n"
         "{\n"
         '  "shots": [\n'
         "    {\n"
-        '      "asset_id": "必须从上面素材库的 asset_id 中选择",\n'
+        '      "asset_id": "从上面实拍素材库 asset_id 中选择，或使用 mg:metric / mg:steps / mg:compare / mg:quote",\n'
         '      "text": "该镜头的口播文案（口语化、自然简短）",\n'
         '      "title": "屏幕短标题（4~10字，不需要可留空）",\n'
         '      "effect": "zoom_in | zoom_out | kenburns | none",\n'
@@ -241,6 +421,8 @@ def direct_storyboard(
     if not isinstance(raw_shots, list) or not raw_shots:
         return None
 
+    from .motion_graphics import is_mg_asset
+
     by_id = {a.id: a for a in visual}
     used_ranges: dict[str, list[tuple[float, float]]] = defaultdict(list)
     shots: list[dict] = []
@@ -251,13 +433,24 @@ def direct_storyboard(
         if not text:
             continue
         aid = str(sh.get("asset_id") or "").strip()
+        trans = str(sh.get("transition") or "natural").strip()
+        if trans not in VALID_TRANSITIONS:
+            trans = "natural"
+        if is_mg_asset(aid):
+            shots.append({
+                "asset_id": aid.lower(),
+                "asset_start": 0.0,
+                "text": text,
+                "title": str(sh.get("title") or "").strip()[:20],
+                "effect": "none",
+                "transition": trans,
+                "reason": str(sh.get("reason") or "代码动效信息图").strip()[:30],
+            })
+            continue
         a = by_id.get(aid) or visual[i % len(visual)]
         eff = str(sh.get("effect") or "").strip()
         if eff not in VALID_EFFECTS:
             eff = (getattr(a, "vision_meta", None) or {}).get("suggested_effect") or "kenburns"
-        trans = str(sh.get("transition") or "natural").strip()
-        if trans not in VALID_TRANSITIONS:
-            trans = "natural"
         need = estimate_duration(text)
         start = 0.0
         if a.kind == "video" and a.duration > 0:

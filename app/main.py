@@ -26,7 +26,7 @@ from .store import (abs_path, asset_dir, audio_dir, create_project, delete_proje
 from .themes import get_theme, list_themes
 
 from contextlib import asynccontextmanager
-from .routers import avatars_router, media_router, replicate_router, settings_router
+from .routers import avatars_router, media_router, replicate_router, settings_router, workflow_router
 
 logger = logging.getLogger("video_studio")
 
@@ -173,6 +173,7 @@ app.include_router(settings_router.router)
 app.include_router(media_router.router)
 app.include_router(avatars_router.router)
 app.include_router(replicate_router.router)
+app.include_router(workflow_router.router)
 
 
 # ----------------------------- 项目 -----------------------------
@@ -465,14 +466,24 @@ def api_analyze_all(pid: str):
         return {"assets": [a.model_dump() for a in proj.assets]}
 
 
-def _describe_assets_batch(pid: str, asset_ids: list[str] | None = None, force: bool = False) -> tuple[int, list]:
-    """批量调用视觉 API 识别素材画面内容（并发网络调用放锁外，写回放锁内）。"""
+def _describe_assets_batch(
+    pid: str,
+    asset_ids: list[str] | None = None,
+    force: bool = False,
+    allow_local_fallback: bool = False,
+) -> tuple[int, list]:
+    """批量识别素材画面内容（优先云端多模态视觉 API；allow_local_fallback=True 时支持零密钥本地 CV 识别）。"""
     proj = _get(pid)
+    cloud_ready = providers.is_vision_ready()
     targets = [
         a for a in proj.assets
         if a.kind in ("image", "video")
         and (asset_ids is None or a.id in asset_ids)
-        and (force or not (a.caption or "").strip())
+        and (
+            force
+            or not (a.caption or "").strip()
+            or (cloud_ready and (a.vision_meta or {}).get("source") == "local_cv")
+        )
     ]
     if not targets:
         return 0, proj.assets
@@ -482,7 +493,11 @@ def _describe_assets_batch(pid: str, asset_ids: list[str] | None = None, force: 
         if not p or not p.exists():
             return a.id, None
         try:
-            return a.id, vision.describe_asset(p, a.kind, a.duration)
+            return a.id, vision.describe_asset(
+                p, a.kind, a.duration,
+                allow_local_fallback=allow_local_fallback,
+                filename=a.name,
+            )
         except Exception as e:
             logger.warning("视觉识别素材失败(%s/%s): %s", pid, a.id, e)
             return a.id, None
@@ -514,35 +529,46 @@ def _describe_assets_batch(pid: str, asset_ids: list[str] | None = None, force: 
 
 @app.post("/api/projects/{pid}/assets/describe-all")
 def api_describe_all_assets(pid: str, body: dict = None):
-    """使用视觉 API 识别项目中所有图片/视频的画面内容。"""
-    if not providers.is_vision_ready():
-        raise HTTPException(400, "未配置视觉理解模型：请到右上角 ⚙ 设置中配置支持视觉的模型（如通义 Qwen-VL / 豆包视觉 / GPT-4o）")
-    force = bool((body or {}).get("force", False))
-    count, assets = _describe_assets_batch(pid, force=force)
-    return {"described": count, "assets": [a.model_dump() for a in assets]}
+    """识别项目中所有图片/视频画面内容：已配置云端视觉大模型时调用云端 VLM，未配置时自动启用本地 CV 视觉引擎。"""
+    cloud_ready = providers.is_vision_ready()
+    force = bool((body or {}).get("force", False)) or not cloud_ready
+    count, assets = _describe_assets_batch(pid, force=force, allow_local_fallback=True)
+    return {
+        "described": count,
+        "engine": "cloud_vlm" if cloud_ready else "local_cv",
+        "assets": [a.model_dump() for a in assets],
+    }
 
 
 @app.post("/api/projects/{pid}/assets/{aid}/describe")
 def api_describe_single_asset(pid: str, aid: str):
-    """重新识别单个素材的画面内容。"""
-    if not providers.is_vision_ready():
-        raise HTTPException(400, "未配置视觉理解模型")
-    count, assets = _describe_assets_batch(pid, asset_ids=[aid], force=True)
+    """重新识别单个素材的画面内容（支持云端 VLM 与本地 CV 自动回退）。"""
+    cloud_ready = providers.is_vision_ready()
+    count, assets = _describe_assets_batch(pid, asset_ids=[aid], force=True, allow_local_fallback=True)
     asset = next((a for a in assets if a.id == aid), None)
     if not asset:
         raise HTTPException(404, "素材不存在")
-    return {"described": count, "asset": asset.model_dump()}
+    return {
+        "described": count,
+        "engine": "cloud_vlm" if cloud_ready else "local_cv",
+        "asset": asset.model_dump(),
+    }
 
 
 # ----------------------------- 文案 -----------------------------
 
 @app.post("/api/projects/{pid}/script/generate")
 def api_generate_script(pid: str, req: GenerateScriptRequest):
-    _get(pid)
+    proj_snap = _get(pid)
     preset = presets.get_preset(req.scene)
+    asset_hints = [
+        (a.room or a.caption)
+        for a in proj_snap.assets
+        if a.kind in ("image", "video") and (a.room or a.caption)
+    ]
     text, source = script_gen.generate_script(
         req.topic, req.audience, req.tone, req.duration,
-        req.extra, req.source, scene=req.scene,
+        req.extra, req.source, scene=req.scene, asset_hints=asset_hints,
     )
     max_chars = preset.max_chars if preset else 0
     with store.project_lock(pid):
@@ -1336,12 +1362,14 @@ def _auto_build_prepare(pid: str, body: dict) -> tuple[dict, list[dict], str, in
     script_lines = body.get("script_lines")
     script_source = (body.get("script_source") or ("user" if script_lines else "local")).strip()
     if script_lines:
+        from .motion_graphics import is_mg_asset
+
         by_asset = {a.id: a for a in assets}
         seg_defs = []
         for ln in script_lines:
             txt = str(ln.get("text") or "").strip()
             aid = ln.get("asset_id")
-            if not txt or aid not in by_asset:
+            if not txt or (aid not in by_asset and not is_mg_asset(aid)):
                 continue
             raw_dur = ln.get("target_duration")
             if raw_dur in (None, "", 0, 0.0):
@@ -1506,6 +1534,7 @@ def _auto_build_prepare(pid: str, body: dict) -> tuple[dict, list[dict], str, in
     timing_mode = (body.get("timing_mode") or (proj.settings or {}).get("timing_mode") or "").strip().lower()
     if timing_mode and timing_mode not in replicator.VALID_TIMING_MODES:
         raise HTTPException(400, f"不支持的节奏模式：{timing_mode!r}")
+    voice_enhance = str(body.get("voice_enhance") or (proj.settings or {}).get("voice_enhance") or "studio").strip().lower()
 
     plan = {
         "theme_id": theme_id,
@@ -1514,6 +1543,7 @@ def _auto_build_prepare(pid: str, body: dict) -> tuple[dict, list[dict], str, in
         "info": info,
         "scene": preset.id if preset else scene,
         "timing_mode": timing_mode,
+        "voice_enhance": voice_enhance,
         "explicit_global_trans": explicit_global_trans,
         "transition": transition,
     }
@@ -1571,6 +1601,8 @@ def _run_auto_build_job(job: dict, pid: str, body: dict, seg_defs: list[dict],
         cand_settings["scene"] = plan["scene"]
     if plan.get("timing_mode"):
         cand_settings["timing_mode"] = plan["timing_mode"]
+    if plan.get("voice_enhance"):
+        cand_settings["voice_enhance"] = plan["voice_enhance"]
     candidate.settings = cand_settings
     candidate.segments = segs
     candidate.script = "\n".join(s.text for s in segs)
@@ -1620,6 +1652,8 @@ def _run_auto_build_job(job: dict, pid: str, body: dict, seg_defs: list[dict],
                 new_settings["scene"] = plan["scene"]
             if plan.get("timing_mode"):
                 new_settings["timing_mode"] = plan["timing_mode"]
+            if plan.get("voice_enhance"):
+                new_settings["voice_enhance"] = plan["voice_enhance"]
             new_settings["timeline"] = res.get("timeline") or []
             proj.settings = new_settings
             proj.segments = segs

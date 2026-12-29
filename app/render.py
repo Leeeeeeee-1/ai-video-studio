@@ -263,12 +263,14 @@ def _needs_blur_fill(asset_w: int, asset_h: int, target_w: int, target_h: int) -
 def _render_segment_clip(asset_path: Path, kind: str, start: float, dur: float,
                          W: int, H: int, FPS: int, effect: str, dst: Path,
                          has_audio: bool = False, asset_dur: float = 0.0,
-                         asset_w: int = 0, asset_h: int = 0) -> Path | None:
+                         asset_w: int = 0, asset_h: int = 0,
+                         lut_path: Path | None = None) -> Path | None:
     """把单个素材裁成统一规格：
     - 实拍视频：保留原生镜头运动 + 统一微电影调色/颗粒（不强加机械 zoompan），
       素材略短于口播时用轻微慢放（≤1.45x）或无缝循环替代静帧冻结，并提取原声环境音；
     - 静帧图片：施加自然手持微晃与缓动呼吸运镜 + 微胶片颗粒，消除幻灯片感；
-    - 跨画幅素材（如竖拍进横屏）：自动采用柔焦毛玻璃背景 + 完整前景，避免裁掉主体或出现黑边。
+    - 跨画幅素材（如竖拍进横屏）：自动采用柔焦毛玻璃背景 + 完整前景，避免裁掉主体或出现黑边；
+    - 可选 3D `.cube` LUT 自动参考帧配色（lut_path），统一多机位/昼夜色温。
     """
     vf_core = (f"scale={W}:{H}:force_original_aspect_ratio=increase,"
                f"crop={W}:{H},setsar=1,fps={FPS}")
@@ -285,6 +287,12 @@ def _render_segment_clip(asset_path: Path, kind: str, start: float, dur: float,
             else:
                 loop_video = True
 
+    lut_filter = ""
+    lut_cwd: Path | None = None
+    if lut_path and lut_path.exists() and lut_path.stat().st_size > 100:
+        lut_cwd = lut_path.parent
+        lut_filter = f",lut3d=file='{lut_path.name}'"
+
     use_blur_fill = _needs_blur_fill(asset_w, asset_h, W, H)
     primary_fc: str | None = None
     primary_vf = ""
@@ -294,16 +302,17 @@ def _render_segment_clip(asset_path: Path, kind: str, start: float, dur: float,
             f"[bg]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},"
             f"gblur=sigma=24,eq=brightness=-0.10:saturation=0.92[b];"
             f"[fg]scale={W}:{H}:force_original_aspect_ratio=decrease[f];"
-            f"[b][f]overlay=(W-w)/2:(H-h)/2,setsar=1,fps={FPS},{CINEMATIC_GRADE},{pad}[vout]"
+            f"[b][f]overlay=(W-w)/2:(H-h)/2,setsar=1,fps={FPS},{CINEMATIC_GRADE}{lut_filter},{pad}[vout]"
         )
     elif kind == "video":
-        primary_vf = f"{slowmo_filter}{vf_core},{CINEMATIC_GRADE},{pad}"
+        primary_vf = f"{slowmo_filter}{vf_core},{CINEMATIC_GRADE}{lut_filter},{pad}"
     else:
-        primary_vf = (
-            _effect_filter(effect, W, H, FPS, dur, pad)
-            if effect in ("zoom_in", "zoom_out", "kenburns")
-            else f"{vf_core},{CINEMATIC_GRADE},{pad}"
-        )
+        if effect in ("zoom_in", "zoom_out", "kenburns"):
+            primary_vf = _effect_filter(effect, W, H, FPS, dur, pad)
+            if lut_filter:
+                primary_vf = primary_vf.replace(f",{pad}", f"{lut_filter},{pad}")
+        else:
+            primary_vf = f"{vf_core},{CINEMATIC_GRADE}{lut_filter},{pad}"
 
     def _run(vf: str = "", fc: str | None = None):
         cmd = [FF, "-hide_banner", "-loglevel", "error", "-y"]
@@ -319,7 +328,7 @@ def _render_segment_clip(asset_path: Path, kind: str, start: float, dur: float,
             cmd += ["-vf", vf]
         cmd += ["-t", f"{dur:.3f}", "-an", "-c:v", "libx264",
                 "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", str(dst)]
-        return run(cmd, timeout=1200)
+        return run(cmd, cwd=lut_cwd, timeout=1200)
 
     def _valid() -> bool:
         return dst.exists() and dst.stat().st_size > 0 and abs(probe_media(dst).get("duration", 0.0) - dur) <= 0.15
@@ -608,14 +617,19 @@ def _apply_segment_durations(segs: list[dict], pid: str = "", timing_mode: str =
 
 
 def _auto_match_segments(segs: list[dict], assets: list) -> set[str]:
-    """为缺少/失效素材的分镜自动匹配素材（保留有效的手动选择），返回有效素材 id 集合。"""
+    """为缺少/失效素材的分镜自动匹配素材（保留有效的手动选择与 mg:* 代码动效镜），返回有效素材 id 集合。"""
+    from .motion_graphics import is_mg_asset
+
     valid_ids = {a.id for a in assets}
-    unmatched = [dict(s) for s in segs if s.get("asset_id") not in valid_ids]
+    unmatched = [
+        dict(s) for s in segs
+        if s.get("asset_id") not in valid_ids and not is_mg_asset(s.get("asset_id"))
+    ]
     if unmatched:
         matched = match_segments(unmatched, assets)
         mi = 0
         for s in segs:
-            if s.get("asset_id") not in valid_ids:
+            if s.get("asset_id") not in valid_ids and not is_mg_asset(s.get("asset_id")):
                 m = matched[mi]
                 mi += 1
                 s["asset_id"] = m.get("asset_id")
@@ -705,8 +719,16 @@ def _render_project_in_work(
                       "audio_path": None, "is_card": True})
 
     # 4) 分镜裁剪（并发编码，显著缩短多镜头渲染耗时；先按顺序消费 rng 保证混剪种子可复现）
+    from . import color_grade, motion_graphics
+
     total_seg = len(segs)
     asset_map = {a.id: a for a in project.assets}
+    color_ref_id = str((project.settings or {}).get("color_ref_asset_id") or "").strip()
+    color_ref_asset = asset_map.get(color_ref_id) if color_ref_id else None
+    color_ref_path = abs_path(pid, color_ref_asset.path) if color_ref_asset else None
+    color_strength = float((project.settings or {}).get("color_match_strength") or 0.78)
+    lut_cache_dir = project_dir(pid) / "luts"
+
     seg_tasks: list[tuple[int, dict, object, Path, Path | None, float]] = []
     variant_archetypes = (
         (("zoom_in", "zoom_in", "kenburns"), ("fade", "wipeleft", "smoothleft")),
@@ -732,7 +754,27 @@ def _render_project_in_work(
         with cancel.scoped_event(cancel_ev):
             cancel.check()
             amb_wav: Path | None = None
-            if asset and apath and apath.exists():
+            aid_raw = str(s.get("asset_id") or "")
+            if motion_graphics.is_mg_asset(aid_raw):
+                motion_graphics.render_mg_clip(
+                    aid_raw, str(s.get("text") or ""), str(s.get("title") or ""),
+                    theme, clip_path, dur, W, H, FPS,
+                )
+            elif asset and apath and apath.exists():
+                lut_file: Path | None = None
+                if (
+                    color_ref_asset is not None
+                    and color_ref_path is not None
+                    and color_ref_path.exists()
+                    and asset.id != color_ref_asset.id
+                ):
+                    lut_file = color_grade.build_cached_match_lut(
+                        color_ref_path, color_ref_asset.kind,
+                        apath, asset.kind,
+                        lut_cache_dir,
+                        src_at_sec=float(s.get("asset_start") or 0.5),
+                        strength=color_strength,
+                    )
                 amb_wav = _render_segment_clip(
                     apath, asset.kind, float(s.get("asset_start") or 0.0), dur,
                     W, H, FPS, s.get("effect") or "none", clip_path,
@@ -740,6 +782,7 @@ def _render_project_in_work(
                     asset_dur=float(getattr(asset, "duration", 0.0) or 0.0),
                     asset_w=int(getattr(asset, "width", 0) or 0),
                     asset_h=int(getattr(asset, "height", 0) or 0),
+                    lut_path=lut_file,
                 )
             else:
                 _make_still_video(make_placeholder(theme, s["text"]), clip_path, dur, W, H, FPS)
@@ -910,10 +953,12 @@ def _render_project_in_work(
     out_path = out_dir / f"final_{ts}{suffix}.mp4"
     cover_path = out_dir / f"cover_{ts}{suffix}.jpg"
     scene = (project.settings or {}).get("scene") or ""
+    voice_enhance = str((project.settings or {}).get("voice_enhance") or "studio")
     avg_shot = (sum(float(s.get("duration") or 2.5) for s in segs) / len(segs)) if (segs and not scene) else 0.0
     _final_compose(clips, xfade_events, avatar_mov, avatar_full, theme, voice_wav,
                    ass_path, work, out_path, total_dur, W, H, FPS, quality, pid,
-                   rng=rng, ambient_wav=ambient_wav, scene=scene, avg_shot_sec=avg_shot)
+                   rng=rng, ambient_wav=ambient_wav, scene=scene, avg_shot_sec=avg_shot,
+                   voice_enhance=voice_enhance)
     # 11) 生成并校验封面（必须先于项目提交；失败时清理本次候选成片并抛错，保留旧成片）
     try:
         ss = min(total_dur * 0.35, max(0.2, total_dur - 0.3))
@@ -1245,7 +1290,7 @@ def _final_compose(clips: list[dict], xfade_events: list[tuple[int, float, float
                    total_dur: float, W: int, H: int, FPS: int, quality: str,
                    pid: str, rng: random.Random | None = None,
                    ambient_wav: Path | None = None, scene: str = "",
-                   avg_shot_sec: float = 0.0) -> None:
+                   avg_shot_sec: float = 0.0, voice_enhance: str = "studio") -> None:
     """最终合成：超长分镜自动分块预合并 + xfade 转场 + 数字人叠加 + 进度条 + ASS 字幕 + 实拍环境音 + 人声闪避混音。"""
     rng = rng or random.Random()
     if len(clips) > CHUNK_TRIGGER_THRESHOLD:
@@ -1367,10 +1412,12 @@ def _final_compose(clips: list[dict], xfade_events: list[tuple[int, float, float
     else:
         vlabel = "vsub"
 
-    # 音频：近麦人声母带处理 + 实拍原声环境音 + 侧链人声闪避（sidechaincompress）
+    # 音频：一键修音预设（棚录近麦 / 去闷增清晰 / 强力降噪 / 播客磁性 / 原始）+ 实拍环境音 + 侧链闪避
+    from . import audio_enhance
+
+    vo_fx = audio_enhance.build_voice_filter_chain(voice_enhance)
     vo_chain = (
-        f"[{voice_i}:a]highpass=f=75,"
-        f"acompressor=threshold=-18dB:ratio=2.5:attack=10:release=120:makeup=2dB,"
+        f"[{voice_i}:a]{vo_fx},"
         f"volume={float(theme.voice_volume):.3f},apad=whole_dur={total_dur:.3f},atrim=0:{total_dur:.3f}"
     )
     bed_labels: list[str] = []

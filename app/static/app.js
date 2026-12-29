@@ -196,7 +196,12 @@
     if ($("#fAvatarFullscreen")) $("#fAvatarFullscreen").checked = (p.avatar || {}).fullscreen === true;
     state.avatarId = (p.avatar || {}).avatar_id || "";
     state.refBlueprint = (p.settings || {}).reference || null;
+    state.assetSearchIds = null;
+    if ($("#assetSearchInput")) $("#assetSearchInput").value = "";
+    state.reviewNotes = (p.settings || {}).review_notes || [];
+    state.reviewBox = null;
     setSelectIfValid($("#refTimingMode"), (p.settings || {}).timing_mode || "strict_rhythm", "strict_rhythm");
+    setSelectIfValid($("#fVoiceEnhance"), (p.settings || {}).voice_enhance || "studio", "studio");
     renderAvatars3d();
     renderRefBlueprint();
     $("#fIntroOutro").checked = (p.theme || {}).intro === true;
@@ -209,16 +214,17 @@
     const savedGlobalTrans = (p.theme || {}).transition || "natural";
     const byId = Object.fromEntries((p.assets || []).map((a) => [a.id, a]));
     state.scriptLines = (p.segments || [])
-      .filter((s) => s.asset_id && s.text && byId[s.asset_id])
+      .filter((s) => s.asset_id && s.text && (byId[s.asset_id] || String(s.asset_id).startsWith("mg:")))
       .map((s) => {
-        const a = byId[s.asset_id];
+        const isMg = String(s.asset_id).startsWith("mg:");
+        const a = byId[s.asset_id] || { name: s.asset_id, kind: "mg", thumb_url: null };
         const segTr = s.transition || "";
         return {
           asset_id: s.asset_id, asset_start: Number(s.asset_start || 0),
           duration: Number(s.target_duration || 0),
           target_duration: Number(s.target_duration || 0),
           text: s.text, title: s.title || "",
-          effect: s.effect || "kenburns",
+          effect: s.effect || (isMg ? "none" : "kenburns"),
           transition: (!segTr || segTr === savedGlobalTrans) ? "" : segTr,
           reason: s.match_reason || "",
           asset_name: a.name || "", kind: a.kind || "image",
@@ -228,6 +234,7 @@
     renderScriptLines();
     renderAssets();
     renderResult();
+    renderReviewNotes();
     renderClonedPills();
     renderBgmOptions();
 
@@ -249,12 +256,16 @@
 
   function renderAssets() {
     const grid = $("#assetGrid");
-    const assets = visualAssets();
-    $("#assetCount").textContent = `${assets.length} 个素材`;
+    const allAssets = visualAssets();
+    const filterIds = state.assetSearchIds;
+    const assets = filterIds ? allAssets.filter((a) => filterIds.has(a.id)) : allAssets;
+    const colorRefId = (state.project?.settings || {}).color_ref_asset_id || "";
+    $("#assetCount").textContent = filterIds ? `命中 ${assets.length} / ${allAssets.length} 个素材` : `${allAssets.length} 个素材`;
     $("#assetEmpty").classList.toggle("hidden", assets.length > 0);
     grid.innerHTML = assets.map((a, i) => {
       const meta = a.kind === "video" ? `视频 · ${Number(a.duration || 0).toFixed(1)}s` : "图片";
       const cap = a.caption ? `<div class="asset-ai-desc" title="${esc(a.caption)}">👁 ${esc(a.caption)}</div>` : "";
+      const isRef = colorRefId && colorRefId === a.id;
       return `<div class="asset-card" draggable="true" data-id="${esc(a.id)}">
         <div class="asset-drag" title="拖动调整顺序">⋮⋮</div>
         ${a.thumb_url ? `<img src="${esc(a.thumb_url)}?t=${a.created_at}" loading="lazy" alt="" draggable="false">` : ""}
@@ -263,6 +274,7 @@
         <div class="asset-foot">
           <div class="asset-caption" title="${esc(a.name)}">${esc(a.name)} · <span class="muted">${meta}</span></div>
           ${cap}
+          <button type="button" class="asset-lut-btn${isRef ? " active" : ""}" data-color-ref="${esc(a.id)}" title="以该素材为色彩基准，渲染时自动生成 3D LUT 统一全片色温">${isRef ? "🎨 全片参考色调 ✓" : "🎨 设为参考色调"}</button>
         </div>
       </div>`;
     }).join("");
@@ -487,6 +499,13 @@
     if (fv.value) rv.value = fv.value;
   }
 
+  const MG_SHOT_OPTS = [
+    ["mg:metric", "📊 代码动效 · 数据指标卡"],
+    ["mg:steps", "🔀 代码动效 · 步骤流程图"],
+    ["mg:compare", "⚖️ 代码动效 · 双栏对比卡"],
+    ["mg:quote", "✨ 代码动效 · 高亮金句卡"],
+  ];
+
   function renderScriptLines() {
     const box = $("#scriptLines");
     if (!box) return;
@@ -494,13 +513,18 @@
     const effOpts = [["kenburns", "平移"], ["zoom_in", "推进"], ["zoom_out", "拉远"], ["none", "静止"]];
     const total = state.scriptLines.length;
     box.innerHTML = state.scriptLines.map((ln, i) => {
-      const opts = assets.map((a, idx) =>
+      const realOpts = assets.map((a, idx) =>
         `<option value="${esc(a.id)}" ${a.id === ln.asset_id ? "selected" : ""}>${idx + 1}. ${esc(a.name)}</option>`
       ).join("");
+      const mgOpts = MG_SHOT_OPTS.map(([val, label]) =>
+        `<option value="${val}" ${val === ln.asset_id ? "selected" : ""}>${label}</option>`
+      ).join("");
+      const opts = `<optgroup label="实拍素材">${realOpts}</optgroup><optgroup label="代码动效镜头（禁PPT）">${mgOpts}</optgroup>`;
       const eopts = effOpts.map(([val, label]) =>
         `<option value="${val}" ${(ln.effect || "kenburns") === val ? "selected" : ""}>运镜：${label}</option>`
       ).join("");
       const dur = Math.max(estLineSec(ln.text), Number(ln.target_duration || ln.duration || 0));
+      const isMg = String(ln.asset_id || "").startsWith("mg:");
       const curAsset = assets.find((a) => a.id === ln.asset_id);
       const isVideo = curAsset && curAsset.kind === "video";
       const maxStart = isVideo ? Math.max(0, Math.floor((Number(curAsset.duration || 0) - 0.5) * 10) / 10) : 0;
@@ -509,7 +533,7 @@
         : "";
       return `<div class="script-line" data-i="${i}">
         <div class="sl-thumb">
-          ${ln.thumb_url ? `<img src="${esc(ln.thumb_url)}" alt="">` : ""}
+          ${ln.thumb_url ? `<img src="${esc(ln.thumb_url)}" alt="">` : (isMg ? `<div style="display:flex;align-items:center;justify-content:center;height:100%;font-size:12px;color:#f5d89e;background:#161d2f">MG 动效</div>` : "")}
           <span class="sl-room">镜 ${i + 1}</span>
         </div>
         <div class="sl-main">
@@ -588,6 +612,7 @@
         orientation: state.orientation,
         voice: $("#fVoice").value,
         voice_rate: $("#fVoiceRate")?.value || "+0%",
+        voice_enhance: $("#fVoiceEnhance")?.value || "studio",
         avatar: $("#fAvatar").checked,
         avatar_id: state.avatarId,
         avatar_fullscreen: Boolean($("#fAvatarFullscreen")?.checked),
@@ -1810,8 +1835,266 @@
     }
   }
 
+  // ---------------- V3：可视化审片台 / 色调参考 / 自然语言搜素材 / 听感诊断 / Suno配乐词 ----------------
+  function fmtReviewTime(sec) {
+    const s = Math.max(0, Number(sec) || 0);
+    const mm = String(Math.floor(s / 60)).padStart(2, "0");
+    const ss = (s % 60).toFixed(1).padStart(4, "0");
+    return `${mm}:${ss}`;
+  }
+
+  function renderReviewNotes() {
+    const box = $("#reviewNotesList");
+    if (!box) return;
+    const notes = state.reviewNotes || [];
+    if (!notes.length) {
+      box.innerHTML = `<div class="muted" style="font-size:12px">还没有审片打点。播放时随时暂停并记录修改意见，完成后可一键复制修改清单或直达对应分镜微调。</div>`;
+      return;
+    }
+    const catMap = { visual: "画面", text: "文案", pacing: "节奏", motion: "动效", audio: "配音" };
+    box.innerHTML = notes.map((n) => {
+      const boxTag = n.bbox ? ` · 框选(${Math.round(n.bbox.x * 100)}%,${Math.round(n.bbox.y * 100)}%)` : "";
+      const segBtn = n.segment_index ? `<button type="button" class="btn ghost" style="padding:2px 7px;font-size:11.5px" data-rn-jump="${Number(n.segment_index) - 1}">改第${n.segment_index}镜</button>` : "";
+      return `<div class="review-note-item">
+        <span class="rn-time" data-rn-seek="${Number(n.time_sec || 0)}" title="点击跳转到该帧">${fmtReviewTime(n.time_sec)}</span>
+        <span class="rn-meta">${esc(catMap[n.category] || "画面")}${n.segment_index ? ` · 镜${n.segment_index}` : ""}${boxTag}</span>
+        <span class="rn-text">${esc(n.comment)}</span>
+        ${segBtn}
+        <button type="button" class="icon-btn" data-rn-del="${esc(n.id)}" title="删除">✕</button>
+      </div>`;
+    }).join("");
+  }
+
+  function drawReviewBox(box) {
+    const cv = $("#reviewCanvas");
+    if (!cv) return;
+    const rect = cv.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      cv.width = Math.round(rect.width);
+      cv.height = Math.round(rect.height);
+    }
+    const ctx = cv.getContext("2d");
+    ctx.clearRect(0, 0, cv.width, cv.height);
+    if (!box) return;
+    const x = box.x * cv.width, y = box.y * cv.height, w = box.w * cv.width, h = box.h * cv.height;
+    ctx.strokeStyle = "#f5d89e";
+    ctx.lineWidth = 2.5;
+    ctx.fillStyle = "rgba(216,162,74,0.16)";
+    ctx.fillRect(x, y, w, h);
+    ctx.strokeRect(x, y, w, h);
+  }
+
+  function bindV3Workflow() {
+    // 1) 素材自然语言搜索
+    let searchTimer = null;
+    $("#assetSearchInput")?.addEventListener("input", (e) => {
+      const q = (e.target.value || "").trim();
+      clearTimeout(searchTimer);
+      if (!q) { state.assetSearchIds = null; renderAssets(); return; }
+      searchTimer = setTimeout(async () => {
+        const pid = state.project?.id;
+        if (!pid) return;
+        try {
+          const r = await api("GET", `/api/projects/${pid}/assets/search?q=${encodeURIComponent(q)}`);
+          state.assetSearchIds = new Set((r.results || []).map((x) => x.asset_id));
+          renderAssets();
+        } catch (err) {}
+      }, 240);
+    });
+    $("#btnClearAssetSearch")?.addEventListener("click", () => {
+      if ($("#assetSearchInput")) $("#assetSearchInput").value = "";
+      state.assetSearchIds = null;
+      renderAssets();
+    });
+
+    // 2) 素材卡片：一键设为全片参考色调（自动 3D LUT）
+    $("#assetGrid")?.addEventListener("click", async (e) => {
+      const lutBtn = e.target.closest("[data-color-ref]");
+      if (!lutBtn) return;
+      e.stopPropagation();
+      const pid = state.project?.id;
+      if (!pid) return;
+      const aid = lutBtn.dataset.colorRef;
+      const cur = (state.project?.settings || {}).color_ref_asset_id || "";
+      const nextId = cur === aid ? "" : aid;
+      try {
+        const r = await api("POST", `/api/projects/${pid}/color-match`, { ref_asset_id: nextId, strength: 0.78 });
+        state.project.settings = { ...(state.project.settings || {}), color_ref_asset_id: r.ref_asset_id || "" };
+        renderAssets();
+        toast(nextId ? `已设为全片参考色调：渲染时自动生成 3D LUT 统一色温` : "已取消参考色调统一", "ok", 2800);
+      } catch (err) { toast(err.message, "err"); }
+    });
+
+    // 3) 分镜切换为代码动效 mg:* 时立即刷新缩略图与运镜
+    $("#scriptLines")?.addEventListener("change", (e) => {
+      const sel = e.target.closest(".sl-asset-sel");
+      if (!sel || !String(sel.value).startsWith("mg:")) return;
+      const idx = Number(sel.dataset.i);
+      if (state.scriptLines[idx]) {
+        state.scriptLines[idx].asset_id = sel.value;
+        state.scriptLines[idx].asset_start = 0.0;
+        state.scriptLines[idx].kind = "mg";
+        state.scriptLines[idx].effect = "none";
+        state.scriptLines[idx].thumb_url = null;
+        renderScriptLines();
+      }
+    });
+
+    // 4) 听感诊断 & 一键推荐修音预设
+    $("#btnDiagnoseAudio")?.addEventListener("click", async () => {
+      const pid = state.project?.id;
+      if (!pid) return;
+      const btn = $("#btnDiagnoseAudio");
+      btn.disabled = true; btn.textContent = "🩺 诊断中…";
+      try {
+        const r = await api("POST", `/api/projects/${pid}/audio/diagnose`, {});
+        if (r.recommended_preset) setSelectIfValid($("#fVoiceEnhance"), r.recommended_preset, "studio");
+        toast(r.summary || "诊断完成", "ok", 4200);
+      } catch (err) { toast(err.message, "err"); }
+      finally { btn.disabled = false; btn.textContent = "🩺 听感诊断"; }
+    });
+
+    // 5) 生成并复制 Suno AI 配乐提示词
+    $("#btnSunoPrompt")?.addEventListener("click", async () => {
+      const pid = state.project?.id;
+      if (!pid) return;
+      const btn = $("#btnSunoPrompt");
+      btn.disabled = true; btn.textContent = "🎼 生成中…";
+      try {
+        const r = await api("POST", `/api/projects/${pid}/bgm/suno-prompt`, {
+          scene: state.scene,
+          script: ($("#fScript")?.value || "").trim(),
+        });
+        const txt = r.suno_prompt || "";
+        try { await navigator.clipboard.writeText(txt); } catch (e) {}
+        toast(`已复制 Suno 提示词：${txt.slice(0, 56)}…`, "ok", 5000);
+      } catch (err) { toast(err.message, "err"); }
+      finally { btn.disabled = false; btn.textContent = "🎼 Suno配乐词"; }
+    });
+
+    // 6) 可视化审片台：播放时间同步、Canvas 框选、添加/跳转/复制清单
+    const vid = $("#resultVideo");
+    const cv = $("#reviewCanvas");
+    if (vid) {
+      const syncT = () => { if ($("#reviewCurTime")) $("#reviewCurTime").textContent = fmtReviewTime(vid.currentTime); };
+      vid.addEventListener("timeupdate", syncT);
+      vid.addEventListener("pause", syncT);
+    }
+    $("#btnToggleReviewBox")?.addEventListener("click", () => {
+      if (!cv) return;
+      const turningOn = cv.classList.contains("hidden");
+      cv.classList.toggle("hidden", !turningOn);
+      $("#btnToggleReviewBox").textContent = turningOn ? "✓ 退出画面框选" : "📐 开启画面框选";
+      if (turningOn && vid && !vid.paused) vid.pause();
+      if (turningOn) {
+        drawReviewBox(state.reviewBox);
+        toast("请在视频画面上拖动框选要修改的区域", "", 2200);
+      } else {
+        state.reviewBox = null;
+        $("#reviewBoxHint")?.classList.add("hidden");
+      }
+    });
+    if (cv) {
+      let dragging = false, sx = 0, sy = 0;
+      const normPt = (ev) => {
+        const r = cv.getBoundingClientRect();
+        return [
+          Math.max(0, Math.min(1, (ev.clientX - r.left) / Math.max(1, r.width))),
+          Math.max(0, Math.min(1, (ev.clientY - r.top) / Math.max(1, r.height))),
+        ];
+      };
+      cv.addEventListener("pointerdown", (ev) => {
+        if (vid && !vid.paused) vid.pause();
+        dragging = true;
+        [sx, sy] = normPt(ev);
+        state.reviewBox = { x: sx, y: sy, w: 0.01, h: 0.01 };
+        drawReviewBox(state.reviewBox);
+      });
+      cv.addEventListener("pointermove", (ev) => {
+        if (!dragging) return;
+        const [cx, cy] = normPt(ev);
+        state.reviewBox = {
+          x: Math.min(sx, cx), y: Math.min(sy, cy),
+          w: Math.max(0.02, Math.abs(cx - sx)), h: Math.max(0.02, Math.abs(cy - sy)),
+        };
+        drawReviewBox(state.reviewBox);
+      });
+      const endDrag = () => {
+        if (!dragging) return;
+        dragging = false;
+        const hint = $("#reviewBoxHint");
+        if (hint && state.reviewBox) {
+          hint.textContent = `已框选区域：x=${Math.round(state.reviewBox.x * 100)}%, y=${Math.round(state.reviewBox.y * 100)}%, w=${Math.round(state.reviewBox.w * 100)}%, h=${Math.round(state.reviewBox.h * 100)}%`;
+          hint.classList.remove("hidden");
+        }
+        $("#reviewComment")?.focus();
+      };
+      cv.addEventListener("pointerup", endDrag);
+      cv.addEventListener("pointerleave", endDrag);
+    }
+
+    $("#btnAddReviewNote")?.addEventListener("click", async () => {
+      const pid = state.project?.id;
+      if (!pid) return;
+      const comment = ($("#reviewComment")?.value || "").trim();
+      if (!comment) return toast("请填写修改意见", "err");
+      try {
+        const r = await api("POST", `/api/projects/${pid}/review-notes`, {
+          time_sec: vid ? Number(vid.currentTime || 0) : 0,
+          category: $("#reviewCategory")?.value || "visual",
+          bbox: state.reviewBox,
+          comment,
+        });
+        state.reviewNotes = r.notes || [];
+        if ($("#reviewComment")) $("#reviewComment").value = "";
+        state.reviewBox = null;
+        drawReviewBox(null);
+        $("#reviewBoxHint")?.classList.add("hidden");
+        renderReviewNotes();
+        toast("已记录审片修改点", "ok", 2000);
+      } catch (err) { toast(err.message, "err"); }
+    });
+
+    $("#btnCopyReviewList")?.addEventListener("click", async () => {
+      const pid = state.project?.id;
+      if (!pid) return;
+      try {
+        const r = await api("POST", `/api/projects/${pid}/review-notes/checklist`, {});
+        if (!r.count) return toast("暂无审片修改记录", "");
+        try { await navigator.clipboard.writeText(r.markdown); } catch (e) {}
+        toast(`已复制 ${r.count} 条审片修改清单到剪贴板`, "ok", 3000);
+      } catch (err) { toast(err.message, "err"); }
+    });
+
+    $("#reviewNotesList")?.addEventListener("click", async (e) => {
+      const seek = e.target.closest("[data-rn-seek]");
+      if (seek && vid) {
+        vid.currentTime = Number(seek.dataset.rnSeek || 0);
+        vid.pause();
+        return;
+      }
+      const jump = e.target.closest("[data-rn-jump]");
+      if (jump) {
+        const idx = Number(jump.dataset.rnJump || 0);
+        goStep(2);
+        const ta = $$("#scriptLines .sl-text")[idx];
+        if (ta) { ta.scrollIntoView({ behavior: "smooth", block: "center" }); ta.focus(); }
+        return;
+      }
+      const del = e.target.closest("[data-rn-del]");
+      if (del && state.project?.id) {
+        try {
+          const r = await api("DELETE", `/api/projects/${state.project.id}/review-notes/${encodeURIComponent(del.dataset.rnDel)}`);
+          state.reviewNotes = r.notes || [];
+          renderReviewNotes();
+        } catch (err) { toast(err.message, "err"); }
+      }
+    });
+  }
+
   async function init() {
     bind();
+    bindV3Workflow();
     try {
       await Promise.all([loadThemes(), loadPresets(), loadAvatars3d(), loadBgmTracks(), refreshVoices(), loadSettingsQuietly()]);
       await loadProjects();
